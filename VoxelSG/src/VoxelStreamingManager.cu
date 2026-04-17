@@ -20,6 +20,24 @@ __device__ __forceinline__ unsigned int hashBlockCoordinate(int3 blockCoord, int
     return hash % numBuckets;
 }
 
+__device__ __forceinline__ unsigned int hashBlockCoordinate4D(int3 blockCoord, unsigned char dir, int numBuckets) {
+    unsigned int hash = (blockCoord.x * 73856093) ^
+                       (blockCoord.y * 19349663) ^
+                       (blockCoord.z * 83492791) ^
+                       ((unsigned int)dir * 2654435761u);
+    return hash % numBuckets;
+}
+
+__device__ __forceinline__ bool hashSlotMatches(const HashSlot& slot, const int3& blockCoord, unsigned char dir) {
+    if (slot.ptr == HASH_SLOT_FREE) return false;
+#if VOXELSG_HASH_4D
+    return (slot.pos.x == blockCoord.x && slot.pos.y == blockCoord.y && slot.pos.z == blockCoord.z && slot.dir == dir);
+#else
+    (void)dir;
+    return (slot.pos.x == blockCoord.x && slot.pos.y == blockCoord.y && slot.pos.z == blockCoord.z);
+#endif
+}
+
 __device__ __forceinline__ float3 SDFBlockToWorld(const int3& sdfBlock, float voxelSize) {
     return make_float3(
         sdfBlock.x * SDF_BLOCK_SIZE * voxelSize,
@@ -72,6 +90,10 @@ __global__ void streamOutFindBlocksKernel_OPTIMIZED(
             info.pos.y = slot.pos.y;
             info.pos.z = slot.pos.z;
             info.ptr = slot.ptr;
+            info.dir = slot.dir;
+            info._pad0 = 0;
+            info._pad1 = 0;
+            info._pad2 = 0;
             
             // Atomically add to output list
             unsigned int outputIdx = atomicAdd(d_outputCounter, 1);
@@ -296,8 +318,14 @@ __global__ void streamOutCopyBlocksKernel(
         // Find hash entry and delete it
         int3 blockCoord = make_int3(info.pos.x, info.pos.y, info.pos.z);
         
-        // Hash function (same as allocation)
+#if VOXELSG_HASH_4D
+        const unsigned char blockDir = info.dir;
+        unsigned int bucketId = hashBlockCoordinate4D(blockCoord, blockDir, numBuckets);
+#else
+        const unsigned char blockDir = (unsigned char)VOXELSG_HASH_DEFAULT_DIR;
+        (void)blockDir;
         unsigned int bucketId = hashBlockCoordinate(blockCoord, numBuckets);
+#endif
         unsigned int bucketStart = bucketId * bucketSize;
         
         // Search in bucket
@@ -306,15 +334,20 @@ __global__ void streamOutCopyBlocksKernel(
             unsigned int slotIdx = bucketStart + j;
             HashSlot* slot = &d_hashTable[slotIdx];
             
-            if (slot->ptr != HASH_SLOT_FREE &&
+            if (slot->ptr == info.ptr &&
                 slot->pos.x == blockCoord.x &&
                 slot->pos.y == blockCoord.y &&
-                slot->pos.z == blockCoord.z) {
+                slot->pos.z == blockCoord.z
+#if VOXELSG_HASH_4D
+                && slot->dir == info.dir
+#endif
+                ) {
                 // Found! Delete hash entry
                 // Expert code uses: pos = (0,0,0), ptr = FREE_ENTRY (-2)
                 // We use: pos = (0,0,0), ptr = HASH_SLOT_FREE (-1) for consistency with our codebase
                 slot->ptr = HASH_SLOT_FREE;
                 slot->pos = make_int3(0, 0, 0);  // Expert code uses (0,0,0), not (-1,-1,-1)
+                slot->dir = (unsigned char)VOXELSG_HASH_DEFAULT_DIR;
                 slot->offset = 0;
                 found = true;
                 break;
@@ -327,13 +360,18 @@ __global__ void streamOutCopyBlocksKernel(
                 unsigned int slotIdx = (bucketStart + i) % totalHashSize;
                 HashSlot* slot = &d_hashTable[slotIdx];
                 
-                if (slot->ptr != HASH_SLOT_FREE &&
+                if (slot->ptr == info.ptr &&
                     slot->pos.x == blockCoord.x &&
                     slot->pos.y == blockCoord.y &&
-                    slot->pos.z == blockCoord.z) {
+                    slot->pos.z == blockCoord.z
+#if VOXELSG_HASH_4D
+                    && slot->dir == info.dir
+#endif
+                    ) {
                     // Found! Delete hash entry
                     slot->ptr = HASH_SLOT_FREE;
                     slot->pos = make_int3(0, 0, 0);
+                    slot->dir = (unsigned char)VOXELSG_HASH_DEFAULT_DIR;
                     slot->offset = 0;
                     found = true;
                     break;
@@ -493,9 +531,16 @@ __global__ void streamInHashAllocKernel(
     // Get block coordinates from descriptor
     const SDFBlockInfo& desc = d_SDFBlockDescs[blockID];
     int3 blockCoord = make_int3(desc.pos.x, desc.pos.y, desc.pos.z);
+#if VOXELSG_HASH_4D
+    const unsigned char blockDir = desc.dir;
+    unsigned int baseBucketId = hashBlockCoordinate4D(blockCoord, blockDir, numBuckets);
+#else
+    const unsigned char blockDir = (unsigned char)VOXELSG_HASH_DEFAULT_DIR;
+    (void)blockDir;
+    unsigned int baseBucketId = hashBlockCoordinate(blockCoord, numBuckets);
+#endif
     
     // Allocate block in hash table (similar to allocBlock, but we already have the block index)
-    unsigned int baseBucketId = hashBlockCoordinate(blockCoord, numBuckets);
     unsigned int baseBucketStart = baseBucketId * bucketSize;
     
     bool inserted = false;
@@ -512,6 +557,11 @@ __global__ void streamInHashAllocKernel(
                 // Double-check slot is still free
                 if (slot->ptr == -1) {
                     slot->pos = blockCoord;
+#if VOXELSG_HASH_4D
+                    slot->dir = desc.dir;
+#else
+                    slot->dir = (unsigned char)VOXELSG_HASH_DEFAULT_DIR;
+#endif
                     slot->ptr = ptr;  // Block index
                     slot->offset = 0;
                     inserted = true;
@@ -531,7 +581,11 @@ __global__ void streamInHashAllocKernel(
         } else if (slot->ptr == ptr &&
                    slot->pos.x == blockCoord.x &&
                    slot->pos.y == blockCoord.y &&
-                   slot->pos.z == blockCoord.z) {
+                   slot->pos.z == blockCoord.z
+#if VOXELSG_HASH_4D
+                   && slot->dir == desc.dir
+#endif
+                   ) {
             // Already exists, skip
             inserted = true;
             // Store debug info
@@ -562,6 +616,11 @@ __global__ void streamInHashAllocKernel(
                 if (atomicCAS(&d_hashBucketMutex[targetBucketId], expected, 1) == expected) {
                     if (slot->ptr == -1) {
                         slot->pos = blockCoord;
+#if VOXELSG_HASH_4D
+                        slot->dir = desc.dir;
+#else
+                        slot->dir = (unsigned char)VOXELSG_HASH_DEFAULT_DIR;
+#endif
                         slot->ptr = ptr;  // Block index
                         slot->offset = 0;
                         inserted = true;
@@ -581,7 +640,11 @@ __global__ void streamInHashAllocKernel(
             } else if (slot->ptr == ptr &&
                        slot->pos.x == blockCoord.x &&
                        slot->pos.y == blockCoord.y &&
-                       slot->pos.z == blockCoord.z) {
+                       slot->pos.z == blockCoord.z
+#if VOXELSG_HASH_4D
+                       && slot->dir == desc.dir
+#endif
+                       ) {
                 // Already exists in open addressing slot
                 inserted = true;
                 // Store debug info

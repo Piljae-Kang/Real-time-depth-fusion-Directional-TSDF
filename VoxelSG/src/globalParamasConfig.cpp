@@ -306,9 +306,14 @@ void GlobalParamsConfig::setDefault() {
     
     // Timings detailed enabled: Whether to measure time consumed by each processing step
     g_timingsDetailledEnabled = false;
+
+    g_timingsDetailledEnabledOurs = false;
     
     // Total timing enabled: Whether to measure time consumed by entire processing pipeline
     g_timingsTotalEnabled = false;
+
+    g_debugVerbose = false;
+    g_perfLogIntegration = false;
     
     // Garbage collection enabled: Whether to automatically perform memory deallocation and cleanup
     g_garbageCollectionEnabled = false;

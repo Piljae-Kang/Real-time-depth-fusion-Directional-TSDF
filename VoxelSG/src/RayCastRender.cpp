@@ -18,6 +18,25 @@
 
 namespace fs = std::filesystem;
 
+namespace {
+/** Same convention as RayCastRender.cu: R*(0,0,1) at indices 2,6,10; use -forward for view-facing slab bin. */
+int requiredHashDirBinFromCameraPose(const float* m16) {
+    if (!m16) return -1;
+    float fx = m16[2], fy = m16[6], fz = m16[10];
+    double len = std::sqrt((double)fx * fx + (double)fy * fy + (double)fz * fz);
+    if (len < 1e-8) return -1;
+    fx = (float)(-fx / len);
+    fy = (float)(-fy / len);
+    fz = (float)(-fz / len);
+    float ax = std::fabs(fx), ay = std::fabs(fy), az = std::fabs(fz);
+    unsigned char b;
+    if (ax >= ay && ax >= az) b = (fx >= 0.0f) ? 0u : 1u;
+    else if (ay >= ax && ay >= az) b = (fy >= 0.0f) ? 2u : 3u;
+    else b = (fz >= 0.0f) ? 4u : 5u;
+    return (int)b;
+}
+} // namespace
+
 // Forward declaration of CUDA types
 struct float3;
 struct float4;
@@ -41,7 +60,12 @@ extern "C" void extractSurfacePointsCUDA(
     float4* d_outputColors,
     float4* d_outputNormals,
     int maxPoints,
-    int* d_pointCount
+    int* d_pointCount,
+    int requiredHashDirBin,
+    const int3* d_spatialWinKeys,
+    const unsigned char* d_spatialWinDirs,
+    int numSpatialWin,
+    int useSpatialRepDir
 );
 
 /**
@@ -112,8 +136,10 @@ bool RayCastRender::initialize(int width, int height) {
     }
     
     m_isAllocated = true;
-    std::cout << "RayCastRender: Initialized with size " << width << "x" << height << std::endl;
-    
+    if (GlobalParamsConfig::get().g_debugVerbose) {
+        std::cout << "RayCastRender: Initialized with size " << width << "x" << height << std::endl;
+    }
+
     return true;
 }
 
@@ -135,10 +161,12 @@ void RayCastRender::render(const VoxelScene* voxelScene,
         return;
     }
     
-    std::cout << "RayCastRender: Starting ray cast rendering..." << std::endl;
-    std::cout << "  Output size: " << m_width << "x" << m_height << std::endl;
-    std::cout << "  Depth range: [" << minDepth << ", " << maxDepth << "]" << std::endl;
-    
+    if (GlobalParamsConfig::get().g_debugVerbose) {
+        std::cout << "RayCastRender: Starting ray cast rendering..." << std::endl;
+        std::cout << "  Output size: " << m_width << "x" << m_height << std::endl;
+        std::cout << "  Depth range: [" << minDepth << ", " << maxDepth << "]" << std::endl;
+    }
+
     // Get hash data and params from VoxelScene
     CUDAHashRef hashData = voxelScene->getHashData();
     const Params& params = voxelScene->getParams();
@@ -162,8 +190,9 @@ void RayCastRender::render(const VoxelScene* voxelScene,
         voxelSize,
         params.hashSlotNum, params.slotSize, params.totalHashSize
     );
-    std::cout << "RayCastRender: Ray cast rendering completed!" << std::endl;
-
+    if (GlobalParamsConfig::get().g_debugVerbose) {
+        std::cout << "RayCastRender: Ray cast rendering completed!" << std::endl;
+    }
 
 #ifdef RAY_DEBUG
 
@@ -297,32 +326,32 @@ bool RayCastRender::savePointCloudPLY(const std::string& filePath) {
             << r << " " << g << " " << b << "\n";
     }
 
-    std::cout << "RayCastRender: Saved point cloud to " << outPath << " (" << validCount << " points)" << std::endl;
+    if (GlobalParamsConfig::get().g_debugVerbose) {
+        std::cout << "RayCastRender: Saved point cloud to " << outPath << " (" << validCount << " points)" << std::endl;
+    }
     return true;
 }
 
-/**
- * Extract surface points from voxel grid
- */
-int RayCastRender::extractSurfacePoints(const VoxelScene* voxelScene,
-                                        float minSDF,
-                                        float maxSDF,
-                                        unsigned int minWeight) {
+int RayCastRender::extractSurfacePointsWithRequiredBin(const VoxelScene* voxelScene,
+                                                       int requiredHashDirBin,
+                                                       float minSDF,
+                                                       float maxSDF,
+                                                       unsigned int minWeight,
+                                                       bool useSpatialRepDir) {
     if (!voxelScene) {
-        std::cerr << "RayCastRender::extractSurfacePoints: Invalid voxelScene!" << std::endl;
+        std::cerr << "RayCastRender::extractSurfacePointsWithRequiredBin: Invalid voxelScene!" << std::endl;
         return 0;
     }
-    
+
     const CUDAHashRef& hashData = voxelScene->getHashData();
     const Params& params = voxelScene->getParams();
-    
-    // Allocate buffers if not already allocated
+
     if (!m_d_extractedPositions) {
         cudaError_t err1 = cudaMalloc(&m_d_extractedPositions, m_maxExtractedPoints * sizeof(float4));
         cudaError_t err2 = cudaMalloc(&m_d_extractedColors, m_maxExtractedPoints * sizeof(float4));
         cudaError_t err3 = cudaMalloc(&m_d_extractedNormals, m_maxExtractedPoints * sizeof(float4));
         cudaError_t err4 = cudaMalloc(&m_d_extractedCount, sizeof(int));
-        
+
         if (err1 != cudaSuccess || err2 != cudaSuccess || err3 != cudaSuccess || err4 != cudaSuccess) {
             std::cerr << "RayCastRender::extractSurfacePoints: Failed to allocate GPU memory!" << std::endl;
             if (m_d_extractedPositions) cudaFree(m_d_extractedPositions);
@@ -336,11 +365,25 @@ int RayCastRender::extractSurfacePoints(const VoxelScene* voxelScene,
             return 0;
         }
     }
-    
-    // Reset point count
+
     cudaMemset(m_d_extractedCount, 0, sizeof(int));
-    
-    // Call CUDA kernel
+
+    const int3* d_winKeys = nullptr;
+    const unsigned char* d_winDirs = nullptr;
+    int nWin = 0;
+#if VOXELSG_HASH_4D
+    void* pWinK = nullptr;
+    void* pWinD = nullptr;
+    if (useSpatialRepDir && requiredHashDirBin < 0) {
+        if (!buildSpatialWinningDirsForExtractionCUDA(hashData, params, &pWinK, &pWinD, &nWin)) {
+            std::cerr << "RayCastRender::extractSurfacePointsWithRequiredBin: buildSpatialWinningDirsForExtractionCUDA failed\n";
+            return 0;
+        }
+        d_winKeys = static_cast<const int3*>(pWinK);
+        d_winDirs = static_cast<const unsigned char*>(pWinD);
+    }
+#endif
+
     extractSurfacePointsCUDA(
         hashData,
         params,
@@ -351,17 +394,130 @@ int RayCastRender::extractSurfacePoints(const VoxelScene* voxelScene,
         m_d_extractedColors,
         m_d_extractedNormals,
         m_maxExtractedPoints,
-        m_d_extractedCount
-    );
-    
-    // Read back point count
+        m_d_extractedCount,
+        requiredHashDirBin,
+        d_winKeys,
+        d_winDirs,
+        nWin,
+        (useSpatialRepDir && requiredHashDirBin < 0) ? 1 : 0);
+
+#if VOXELSG_HASH_4D
+    if (pWinK) cudaFree(pWinK);
+    if (pWinD) cudaFree(pWinD);
+#endif
+
     cudaMemcpy(&m_numExtractedPoints, m_d_extractedCount, sizeof(int), cudaMemcpyDeviceToHost);
-    
-    std::cout << "RayCastRender::extractSurfacePoints: Extracted " << m_numExtractedPoints 
-              << " surface points (SDF range: [" << minSDF << ", " << maxSDF 
-              << "], minWeight: " << minWeight << ")" << std::endl;
-    
     return m_numExtractedPoints;
+}
+
+/**
+ * Extract surface points from voxel grid
+ */
+int RayCastRender::extractSurfacePoints(const VoxelScene* voxelScene,
+                                        float minSDF,
+                                        float maxSDF,
+                                        unsigned int minWeight,
+                                        const float* cameraPose4x4RowMajor) {
+    if (!voxelScene) {
+        std::cerr << "RayCastRender::extractSurfacePoints: Invalid voxelScene!" << std::endl;
+        return 0;
+    }
+
+    int requiredHashDirBin = -1;
+#if VOXELSG_HASH_4D
+    requiredHashDirBin = requiredHashDirBinFromCameraPose(cameraPose4x4RowMajor);
+#endif
+
+#if VOXELSG_HASH_4D
+    const bool useRep = (requiredHashDirBin < 0);
+    int n = extractSurfacePointsWithRequiredBin(voxelScene, requiredHashDirBin, minSDF, maxSDF, minWeight, useRep);
+#else
+    int n = extractSurfacePointsWithRequiredBin(voxelScene, requiredHashDirBin, minSDF, maxSDF, minWeight, false);
+#endif
+
+    if (GlobalParamsConfig::get().g_debugVerbose) {
+        std::cout << "RayCastRender::extractSurfacePoints: Extracted " << n
+                  << " surface points (SDF range: [" << minSDF << ", " << maxSDF
+                  << "], minWeight: " << minWeight << ")" << std::endl;
+    }
+
+    return n;
+}
+
+int RayCastRender::extractSurfacePointsForDirection(const VoxelScene* voxelScene,
+                                                    int directionBin,
+                                                    float minSDF,
+                                                    float maxSDF,
+                                                    unsigned int minWeight) {
+    if (!voxelScene) {
+        std::cerr << "RayCastRender::extractSurfacePointsForDirection: Invalid voxelScene!" << std::endl;
+        return 0;
+    }
+
+    int bin = -1;
+#if VOXELSG_HASH_4D
+    if (directionBin < 0 || directionBin > 5) {
+        std::cerr << "RayCastRender::extractSurfacePointsForDirection: directionBin must be 0..5, got "
+                  << directionBin << std::endl;
+        return 0;
+    }
+    bin = directionBin;
+#endif
+
+    int n = extractSurfacePointsWithRequiredBin(voxelScene, bin, minSDF, maxSDF, minWeight, false);
+
+    if (GlobalParamsConfig::get().g_debugVerbose) {
+        std::cout << "RayCastRender::extractSurfacePointsForDirection: dir=" << directionBin
+                  << " -> " << n << " points" << std::endl;
+    }
+
+    return n;
+}
+
+int RayCastRender::extractSurfacePointsAllDirections(const VoxelScene* voxelScene,
+                                                     int outCounts[6],
+                                                     float minSDF,
+                                                     float maxSDF,
+                                                     unsigned int minWeight,
+                                                     const std::string& savePathStem) {
+    if (!outCounts) {
+        return 0;
+    }
+    if (!voxelScene) {
+        std::cerr << "RayCastRender::extractSurfacePointsAllDirections: Invalid voxelScene!" << std::endl;
+        return 0;
+    }
+
+    int total = 0;
+#if VOXELSG_HASH_4D
+    for (int d = 0; d < 6; ++d) {
+        outCounts[d] = extractSurfacePointsWithRequiredBin(voxelScene, d, minSDF, maxSDF, minWeight, false);
+        total += outCounts[d];
+        if (!savePathStem.empty() && outCounts[d] > 0) {
+            std::string path = savePathStem + "_dir" + std::to_string(d) + ".ply";
+            if (!saveExtractedSurfacePointsPLY(path)) {
+                std::cerr << "RayCastRender::extractSurfacePointsAllDirections: failed to save " << path << std::endl;
+            }
+        }
+    }
+#else
+    outCounts[0] = extractSurfacePointsWithRequiredBin(voxelScene, -1, minSDF, maxSDF, minWeight, false);
+    for (int d = 1; d < 6; ++d) {
+        outCounts[d] = 0;
+    }
+    total = outCounts[0];
+    if (!savePathStem.empty() && total > 0) {
+        std::string path = savePathStem + "_dir0.ply";
+        if (!saveExtractedSurfacePointsPLY(path)) {
+            std::cerr << "RayCastRender::extractSurfacePointsAllDirections: failed to save " << path << std::endl;
+        }
+    }
+#endif
+
+    if (GlobalParamsConfig::get().g_debugVerbose) {
+        std::cout << "RayCastRender::extractSurfacePointsAllDirections: total " << total << " points across dirs" << std::endl;
+    }
+    return total;
 }
 
 /**
@@ -440,8 +596,10 @@ bool RayCastRender::saveExtractedSurfacePointsPLY(const std::string& filePath) {
             << r << " " << g << " " << b << "\n";
     }
     
-    std::cout << "RayCastRender::saveExtractedSurfacePointsPLY: Saved " << validCount 
-              << " points to " << filePath << std::endl;
+    if (GlobalParamsConfig::get().g_debugVerbose) {
+        std::cout << "RayCastRender::saveExtractedSurfacePointsPLY: Saved " << validCount
+                  << " points to " << filePath << std::endl;
+    }
     return true;
 }
 

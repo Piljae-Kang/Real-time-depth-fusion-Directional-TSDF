@@ -1,6 +1,11 @@
 #include <cuda_runtime.h>
 #include <device_launch_parameters.h>
 #include <cstdio>
+#include <vector>
+#include <map>
+#include <tuple>
+#include <algorithm>
+#include <cmath>
 #include "../include/CUDAHashRef.h"
 #include "../include/VoxelScene.h"
 
@@ -22,6 +27,9 @@
 // ----------------------------------------------------------------------------
 
 static void printGpuMemoryUsage(const char* tag) {
+    if (!GlobalParamsConfig::get().g_debugVerbose) {
+        return;
+    }
     size_t freeBytes = 0;
     size_t totalBytes = 0;
     cudaError_t err = cudaMemGetInfo(&freeBytes, &totalBytes);
@@ -64,6 +72,37 @@ __device__ __forceinline__ unsigned int hashBlockCoordinate(int3 blockCoord, int
         (blockCoord.y * 19349663) ^
         (blockCoord.z * 83492791);
     return hash % numBuckets; // bucket id
+}
+
+__device__ __forceinline__ unsigned int hashBlockCoordinate4D(int3 blockCoord, unsigned char dir, int numBuckets) {
+    // Mix direction into the 3D hash. Kept simple for now.
+    unsigned int hash = (blockCoord.x * 73856093) ^
+        (blockCoord.y * 19349663) ^
+        (blockCoord.z * 83492791) ^
+        ((unsigned int)dir * 2654435761u);
+    return hash % numBuckets;
+}
+
+__device__ __forceinline__ bool hashSlotMatches(const HashSlot& slot, const int3& blockCoord, unsigned char dir) {
+    if (slot.ptr == HASH_SLOT_FREE) return false;
+#if VOXELSG_HASH_4D
+    return (slot.pos.x == blockCoord.x && slot.pos.y == blockCoord.y && slot.pos.z == blockCoord.z && slot.dir == dir);
+#else
+    (void)dir;
+    return (slot.pos.x == blockCoord.x && slot.pos.y == blockCoord.y && slot.pos.z == blockCoord.z);
+#endif
+}
+
+// 6-direction bin from normal: choose nearest axis-aligned direction.
+// 0:+X, 1:-X, 2:+Y, 3:-Y, 4:+Z, 5:-Z
+__device__ __forceinline__ unsigned char directionBinFromNormal(const float3& n) {
+    float ax = fabsf(n.x);
+    float ay = fabsf(n.y);
+    float az = fabsf(n.z);
+
+    if (ax >= ay && ax >= az) return (n.x >= 0.0f) ? 0u : 1u;
+    if (ay >= ax && ay >= az) return (n.y >= 0.0f) ? 2u : 3u;
+    return (n.z >= 0.0f) ? 4u : 5u;
 }
 
 /**
@@ -139,13 +178,18 @@ __device__ int allocBlock(HashSlot* d_hashTable,
                           unsigned int* d_heapCounter,
                           int* d_hashBucketMutex,
                           const int3& blockCoord,
+                          unsigned char dir,
                           int SDFBlockNum,
                           int numBuckets,
                           int bucketSize,
                           int totalHashSize,
                           bool debug = false) {
-    // Expert code: computeHashPos(pos) -> hash bucket
+#if VOXELSG_HASH_4D
+    unsigned int h = hashBlockCoordinate4D(blockCoord, dir, numBuckets);
+#else
+    (void)dir;
     unsigned int h = hashBlockCoordinate(blockCoord, numBuckets);
+#endif
     unsigned int hp = h * bucketSize;  // hash position (start of bucket)
 
     int firstEmpty = -1;
@@ -156,10 +200,7 @@ __device__ int allocBlock(HashSlot* d_hashTable,
         const HashSlot& curr = d_hashTable[i];
 
         // Expert code: if already allocated and corresponds to current position -> exit
-        if (curr.pos.x == blockCoord.x && 
-            curr.pos.y == blockCoord.y && 
-            curr.pos.z == blockCoord.z && 
-            curr.ptr != HASH_SLOT_FREE) {
+        if (hashSlotMatches(curr, blockCoord, dir)) {
             if (debug) printf("    -> Block already allocated at slot %u\n", i);
             return curr.ptr;
         }
@@ -189,6 +230,7 @@ __device__ int allocBlock(HashSlot* d_hashTable,
                 // Expert code: entry.pos = pos; entry.offset = NO_OFFSET; entry.ptr = consumeHeap() * SDF_BLOCK_SIZE^3;
                 // Note: In our code, ptr stores block index directly (not voxel index)
                 entry.pos = blockCoord;
+                entry.dir = dir;
                 entry.offset = 0;
                 entry.ptr = static_cast<int>(blockIndex);
                 
@@ -266,6 +308,7 @@ __global__ void initHashTableKernel(HashSlot* d_hashTable, int totalHashSize) {
         // But we can explicitly set it here for clarity
         d_hashTable[idx].ptr = HASH_SLOT_FREE;
         d_hashTable[idx].pos = make_int3(0, 0, 0);
+        d_hashTable[idx].dir = (unsigned char)VOXELSG_HASH_DEFAULT_DIR;
         d_hashTable[idx].offset = 0;
     }
 }
@@ -309,7 +352,8 @@ __device__ void allocateBlocksAlongRay(
     int parentPixelIdx,
     int parentPixelX,
     int parentPixelY,
-    uchar allocationMethod
+    uchar allocationMethod,
+    unsigned char dirBin
 ) {
     // Debug: Only print for first few pixels to avoid spam
     if (threadIdx.x == 0 && blockIdx.x == 0 && blockIdx.y == 0) {
@@ -438,6 +482,7 @@ __device__ void allocateBlocksAlongRay(
                    d_heapCounter,
                    d_hashBucketMutex,
                    blockCoord,
+                   dirBin,
                    SDFBlockNum,
                    numBuckets,
                    bucketSize,
@@ -492,6 +537,7 @@ __global__ void allocBlocksFromDepthMapMethod1Kernel(
     int2* d_blockParentUV,
     unsigned char* d_blockAllocationMethod,
     const float3* depthmap,
+    const float3* normalmap,
     int width, int height,
     float truncationDistance,
     int SDFBlockNum,
@@ -579,6 +625,32 @@ __global__ void allocBlocksFromDepthMapMethod1Kernel(
         printf("  voxel size : %f\n", voxelSize);
     }
 
+    // Hash direction bin: default; in 4D + normalmap, use world normal (same convention as Method 2).
+    unsigned char dirBin = (unsigned char)VOXELSG_HASH_DEFAULT_DIR;
+#if VOXELSG_HASH_4D
+    if (normalmap != nullptr) {
+        float3 normal_camera = normalmap[pixelIdx];
+        float nlen = sqrtf(normal_camera.x * normal_camera.x + normal_camera.y * normal_camera.y + normal_camera.z * normal_camera.z);
+        if (nlen > 0.1f) {
+            normal_camera.x /= nlen;
+            normal_camera.y /= nlen;
+            normal_camera.z /= nlen;
+            float3 normal_world = make_float3(
+                cameraTransform[0] * normal_camera.x + cameraTransform[1] * normal_camera.y + cameraTransform[2] * normal_camera.z,
+                cameraTransform[4] * normal_camera.x + cameraTransform[5] * normal_camera.y + cameraTransform[6] * normal_camera.z,
+                cameraTransform[8] * normal_camera.x + cameraTransform[9] * normal_camera.y + cameraTransform[10] * normal_camera.z
+            );
+            nlen = sqrtf(normal_world.x * normal_world.x + normal_world.y * normal_world.y + normal_world.z * normal_world.z);
+            if (nlen > 1e-6f) {
+                normal_world.x /= nlen;
+                normal_world.y /= nlen;
+                normal_world.z /= nlen;
+                dirBin = directionBinFromNormal(normal_world);
+            }
+        }
+    }
+#endif
+
     // Calculate rayMin and rayMax in camera space, then transform to world
     // Like expert code: rayMin = depth - truncation, rayMax = depth + truncation
     float3 cameraRayMin = make_float3(
@@ -628,8 +700,9 @@ __global__ void allocBlocksFromDepthMapMethod1Kernel(
         pixelIdx,
         x,
         y,
-        0
-    ); // Method 1 (camera direction, both sides)
+        0,
+        dirBin
+    ); // Method 1 (view ray ± truncation; dirBin from normal in 4D when normalmap set)
 }
 
 // Helper function to allocate a block if it doesn't exist. Returns block index or -1 on failure.
@@ -644,7 +717,12 @@ __device__ int allocBlockWithMeta(
     int bucketSize,
     int totalHashSize,
     bool debug) {
+    const unsigned char dir = (unsigned char)VOXELSG_HASH_DEFAULT_DIR;
+#if VOXELSG_HASH_4D
+    unsigned int baseBucketId = hashBlockCoordinate4D(blockCoord, dir, numBuckets);
+#else
     unsigned int baseBucketId = hashBlockCoordinate(blockCoord, numBuckets);
+#endif
     unsigned int baseBucketStart = baseBucketId * bucketSize;
 
     for (int retry = 0; retry < MAX_BUCKET_RETRY; ++retry) {
@@ -656,10 +734,7 @@ __device__ int allocBlockWithMeta(
             HashSlot* slot = &d_hashTable[slotIdx];
             int ptr = slot->ptr;
 
-            if (ptr != HASH_SLOT_FREE &&
-                slot->pos.x == blockCoord.x &&
-                slot->pos.y == blockCoord.y &&
-                slot->pos.z == blockCoord.z) {
+            if (hashSlotMatches(*slot, blockCoord, dir)) {
                 return ptr;
             }
 
@@ -675,10 +750,7 @@ __device__ int allocBlockWithMeta(
                 HashSlot* slot = &d_hashTable[slotIdx];
                 int ptr = slot->ptr;
 
-                if (ptr != HASH_SLOT_FREE &&
-                    slot->pos.x == blockCoord.x &&
-                    slot->pos.y == blockCoord.y &&
-                    slot->pos.z == blockCoord.z) {
+                if (hashSlotMatches(*slot, blockCoord, dir)) {
                     return ptr;
                 }
 
@@ -715,9 +787,7 @@ __device__ int allocBlockWithMeta(
         int currentPtr = targetSlot->ptr;
 
         if (currentPtr != HASH_SLOT_FREE) {
-            if (targetSlot->pos.x == blockCoord.x &&
-                targetSlot->pos.y == blockCoord.y &&
-                targetSlot->pos.z == blockCoord.z) {
+            if (hashSlotMatches(*targetSlot, blockCoord, dir)) {
                 d_hashBucketMutex[targetBucketId] = HASH_BUCKET_UNLOCKED;
                 return currentPtr;
             }
@@ -730,6 +800,7 @@ __device__ int allocBlockWithMeta(
         if (heapIndex > 0 && heapIndex < (unsigned int)SDFBlockNum) {
             unsigned int blockIndex = d_heap[heapIndex];
             targetSlot->pos = blockCoord;
+            targetSlot->dir = dir;
             targetSlot->offset = 0;
             __threadfence();
             targetSlot->ptr = static_cast<int>(blockIndex);
@@ -841,6 +912,9 @@ __global__ void allocBlocksFromDepthMapMethod2Kernel(
         normal.z /= normalLength;
     }
 
+    // Select one nearest direction bin out of 6 based on surface normal.
+    unsigned char normalDirBin = directionBinFromNormal(normal);
+
     // Method 2: Trace rays in both camera direction (+truncation) and normal direction (-truncation)
 
     // 1. Camera direction ray (from camera to surface + truncation, both in world coordinates)
@@ -877,7 +951,8 @@ __global__ void allocBlocksFromDepthMapMethod2Kernel(
         pixelIdx,
         x,
         y,
-        0
+        0,
+        normalDirBin
     ); // Method 1 (camera direction)
     }
 
@@ -907,7 +982,8 @@ __global__ void allocBlocksFromDepthMapMethod2Kernel(
         pixelIdx,
         x,
         y,
-        1
+        1,
+        normalDirBin
     ); // Method 2 (normal direction)
 }
 
@@ -1092,6 +1168,14 @@ __global__ void integrateDepthMapIntoBlocksKernel(
         normal.y /= normalLength;
         normal.z /= normalLength;
     }
+
+#if VOXELSG_HASH_4D
+    // Integrate only when sample's nearest normal direction matches block direction.
+    unsigned char sampleDirBin = directionBinFromNormal(normal);
+    if (slot.dir != sampleDirBin) {
+        return;
+    }
+#endif
 
     float weightUpdate = 1.0f;
     VoxelData* voxel = &block[voxelIdx];
@@ -1404,6 +1488,7 @@ extern "C" float allocBlocksFromDepthMapMethod1CUDA(
     CUDAHashRef & hashData,
     const Params & params,
     const float3 * depthmap,
+    const float3 * normalmap,
     int width,
     int height,
     float truncationDistance,
@@ -1476,6 +1561,7 @@ extern "C" float allocBlocksFromDepthMapMethod1CUDA(
         hashData.d_blockParentUV,
         hashData.d_blockAllocationMethod,
         depthmap,
+        normalmap,
         width,
         height,
         truncationDistance,
@@ -1684,11 +1770,16 @@ extern "C" float allocBlocksFromDepthMapCUDA(
     float3 cameraPos,
     float* cameraTransform
 ) {
+#if VOXELSG_HASH_4D
+    // 4D mode: view-ray allocation (Method 1) + HashSlot.dir from normal when normalmap is valid.
+    return allocBlocksFromDepthMapMethod1CUDA(hashData, params, depthmap, normalmap, width, height,
+        truncationDistance, cameraPos, cameraTransform);
+#else
 
 #ifndef USE_NORMAL_DIR_ALLOC
 
-    // Method 1: Camera-direction allocation
-    return allocBlocksFromDepthMapMethod1CUDA(hashData, params, depthmap, width, height,
+    // Method 1: view-ray allocation; pass normalmap for optional future / consistency (ignored when not 4D).
+    return allocBlocksFromDepthMapMethod1CUDA(hashData, params, depthmap, normalmap, width, height,
         truncationDistance, cameraPos, cameraTransform);
 
 
@@ -1717,6 +1808,7 @@ extern "C" float allocBlocksFromDepthMapCUDA(
 
 
 #endif // !#define USE_NORMAL_DIR_ALLOC
+#endif // VOXELSG_HASH_4D
 
 }
 
@@ -1835,3 +1927,456 @@ extern "C" void resetHasMutexCUDA(CUDAHashRef & hashData, const Params & hashPar
 
 
 }
+
+// =============================================================================
+// Directional TSDF: post-integrate blending + spatial winning-dir for extraction (4D only)
+// =============================================================================
+
+#if VOXELSG_HASH_4D
+
+constexpr int kBlendMaxDirsPerSpatial = 6;
+// Min cosine between SDF gradients of two dir-slabs; arccos(...) ~= max angle between "normals"
+constexpr float kBlendMinGradCos = 0.93969262f; // cos(20°)
+
+__device__ inline int3 blendWorldToVirtualVoxelPos(const float3& pos, float voxelSize) {
+    float3 p = make_float3(pos.x / voxelSize, pos.y / voxelSize, pos.z / voxelSize);
+    float3 s = make_float3((p.x > 0) ? 1.0f : ((p.x < 0) ? -1.0f : 0.0f),
+                           (p.y > 0) ? 1.0f : ((p.y < 0) ? -1.0f : 0.0f),
+                           (p.z > 0) ? 1.0f : ((p.z < 0) ? -1.0f : 0.0f));
+    return make_int3((int)floorf(p.x + 0.5f * s.x),
+                     (int)floorf(p.y + 0.5f * s.y),
+                     (int)floorf(p.z + 0.5f * s.z));
+}
+
+__device__ inline int3 blendVirtualVoxelPosToSDFBlock(int3 v) {
+    const int blockSizeMinusOne = SDF_BLOCK_SIZE - 1;
+    if (v.x < 0) v.x -= blockSizeMinusOne;
+    if (v.y < 0) v.y -= blockSizeMinusOne;
+    if (v.z < 0) v.z -= blockSizeMinusOne;
+    return make_int3(v.x / SDF_BLOCK_SIZE, v.y / SDF_BLOCK_SIZE, v.z / SDF_BLOCK_SIZE);
+}
+
+__device__ inline int3 blendVirtualVoxelPosToLocal(int3 v) {
+    int lx = ((v.x % SDF_BLOCK_SIZE) + SDF_BLOCK_SIZE) % SDF_BLOCK_SIZE;
+    int ly = ((v.y % SDF_BLOCK_SIZE) + SDF_BLOCK_SIZE) % SDF_BLOCK_SIZE;
+    int lz = ((v.z % SDF_BLOCK_SIZE) + SDF_BLOCK_SIZE) % SDF_BLOCK_SIZE;
+    return make_int3(lx, ly, lz);
+}
+
+__device__ __forceinline__ unsigned int blendHashBlock4D(int3 blockCoord, unsigned char dir) {
+    unsigned int h = (unsigned int)(blockCoord.x * 73856093) ^
+                     (unsigned int)(blockCoord.y * 19349663) ^
+                     (unsigned int)(blockCoord.z * 83492791) ^
+                     ((unsigned int)dir * 2654435761u);
+    return h;
+}
+
+__device__ __forceinline__ bool blendSlotMatches(const HashSlot& slot, const int3& blockCoord, unsigned char dir) {
+    if (slot.ptr == HASH_SLOT_FREE) return false;
+    return (slot.pos.x == blockCoord.x && slot.pos.y == blockCoord.y && slot.pos.z == blockCoord.z && slot.dir == dir);
+}
+
+__device__ VoxelData blendLookupVoxel(
+    const HashSlot* d_hashTable,
+    int numBuckets,
+    int bucketSize,
+    VoxelData* d_SDFBlocks,
+    const float3& worldPos,
+    float voxelSize,
+    unsigned char hashDirBin
+) {
+    int3 vpos = blendWorldToVirtualVoxelPos(worldPos, voxelSize);
+    int3 blockCoord = blendVirtualVoxelPosToSDFBlock(vpos);
+    int3 local = blendVirtualVoxelPosToLocal(vpos);
+    unsigned int bucketId = blendHashBlock4D(blockCoord, hashDirBin) % (unsigned int)numBuckets;
+    unsigned int hp = bucketId * (unsigned int)bucketSize;
+
+    for (int j = 0; j < bucketSize; j++) {
+        const HashSlot& slot = d_hashTable[hp + j];
+        if (slot.ptr == HASH_SLOT_FREE) continue;
+        if (blendSlotMatches(slot, blockCoord, hashDirBin)) {
+            int voxelIdx = local.x + local.y * SDF_BLOCK_SIZE + local.z * (SDF_BLOCK_SIZE * SDF_BLOCK_SIZE);
+            return d_SDFBlocks[slot.ptr * (SDF_BLOCK_SIZE * SDF_BLOCK_SIZE * SDF_BLOCK_SIZE) + voxelIdx];
+        }
+    }
+    VoxelData empty;
+    empty.sdf = 0.0f;
+    empty.weight = 0;
+    empty.color = make_uchar3(0, 0, 0);
+    return empty;
+}
+
+__device__ float blendGradCosineAt(
+    const HashSlot* d_hashTable,
+    int numBuckets,
+    int bucketSize,
+    VoxelData* d_SDFBlocks,
+    const float3& worldPos,
+    float voxelSize,
+    unsigned char dirA,
+    unsigned char dirB
+) {
+    const float eps = voxelSize * 0.5f;
+    float3 g0 = make_float3(0.0f, 0.0f, 0.0f);
+    float3 g1 = make_float3(0.0f, 0.0f, 0.0f);
+
+    float3 pxp = make_float3(worldPos.x + eps, worldPos.y, worldPos.z);
+    float3 pxn = make_float3(worldPos.x - eps, worldPos.y, worldPos.z);
+    VoxelData vxp = blendLookupVoxel(d_hashTable, numBuckets, bucketSize, d_SDFBlocks, pxp, voxelSize, dirA);
+    VoxelData vxn = blendLookupVoxel(d_hashTable, numBuckets, bucketSize, d_SDFBlocks, pxn, voxelSize, dirA);
+    if (vxp.weight > 0 && vxn.weight > 0) g0.x = (vxp.sdf - vxn.sdf) / (2.0f * eps);
+
+    float3 pyp = make_float3(worldPos.x, worldPos.y + eps, worldPos.z);
+    float3 pyn = make_float3(worldPos.x, worldPos.y - eps, worldPos.z);
+    VoxelData vyp = blendLookupVoxel(d_hashTable, numBuckets, bucketSize, d_SDFBlocks, pyp, voxelSize, dirA);
+    VoxelData vyn = blendLookupVoxel(d_hashTable, numBuckets, bucketSize, d_SDFBlocks, pyn, voxelSize, dirA);
+    if (vyp.weight > 0 && vyn.weight > 0) g0.y = (vyp.sdf - vyn.sdf) / (2.0f * eps);
+
+    float3 pzp = make_float3(worldPos.x, worldPos.y, worldPos.z + eps);
+    float3 pzn = make_float3(worldPos.x, worldPos.y, worldPos.z - eps);
+    VoxelData vzp = blendLookupVoxel(d_hashTable, numBuckets, bucketSize, d_SDFBlocks, pzp, voxelSize, dirA);
+    VoxelData vzn = blendLookupVoxel(d_hashTable, numBuckets, bucketSize, d_SDFBlocks, pzn, voxelSize, dirA);
+    if (vzp.weight > 0 && vzn.weight > 0) g0.z = (vzp.sdf - vzn.sdf) / (2.0f * eps);
+
+    vxp = blendLookupVoxel(d_hashTable, numBuckets, bucketSize, d_SDFBlocks, pxp, voxelSize, dirB);
+    vxn = blendLookupVoxel(d_hashTable, numBuckets, bucketSize, d_SDFBlocks, pxn, voxelSize, dirB);
+    if (vxp.weight > 0 && vxn.weight > 0) g1.x = (vxp.sdf - vxn.sdf) / (2.0f * eps);
+    vyp = blendLookupVoxel(d_hashTable, numBuckets, bucketSize, d_SDFBlocks, pyp, voxelSize, dirB);
+    vyn = blendLookupVoxel(d_hashTable, numBuckets, bucketSize, d_SDFBlocks, pyn, voxelSize, dirB);
+    if (vyp.weight > 0 && vyn.weight > 0) g1.y = (vyp.sdf - vyn.sdf) / (2.0f * eps);
+    vzp = blendLookupVoxel(d_hashTable, numBuckets, bucketSize, d_SDFBlocks, pzp, voxelSize, dirB);
+    vzn = blendLookupVoxel(d_hashTable, numBuckets, bucketSize, d_SDFBlocks, pzn, voxelSize, dirB);
+    if (vzp.weight > 0 && vzn.weight > 0) g1.z = (vzp.sdf - vzn.sdf) / (2.0f * eps);
+
+    float l0 = sqrtf(g0.x * g0.x + g0.y * g0.y + g0.z * g0.z);
+    float l1 = sqrtf(g1.x * g1.x + g1.y * g1.y + g1.z * g1.z);
+    if (l0 < 1e-5f || l1 < 1e-5f) return -1.0f;
+    return (g0.x * g1.x + g0.y * g1.y + g0.z * g1.z) / (l0 * l1);
+}
+
+struct BlendMultiDirGroup {
+    int3 blockPos;
+    int n;
+    int ptrs[kBlendMaxDirsPerSpatial];
+    unsigned char dirs[kBlendMaxDirsPerSpatial];
+};
+
+__global__ void blendDirectionalSDFKernel(
+    const BlendMultiDirGroup* groups,
+    int numGroups,
+    const HashSlot* d_hashTable,
+    int numBuckets,
+    int bucketSize,
+    VoxelData* d_SDFBlocks,
+    float voxelSize
+) {
+    int gi = blockIdx.x;
+    if (gi >= numGroups) return;
+    const BlendMultiDirGroup& g = groups[gi];
+    int voxelIdx = threadIdx.x;
+    if (voxelIdx >= SDF_BLOCK_SIZE * SDF_BLOCK_SIZE * SDF_BLOCK_SIZE) return;
+
+    int n = g.n;
+    if (n < 2) return;
+
+    float sdf[kBlendMaxDirsPerSpatial];
+    float wf[kBlendMaxDirsPerSpatial];
+    uchar3 col[kBlendMaxDirsPerSpatial];
+    bool ok[kBlendMaxDirsPerSpatial];
+    int ptrArr[kBlendMaxDirsPerSpatial];
+    unsigned char dirArr[kBlendMaxDirsPerSpatial];
+
+    for (int i = 0; i < n; ++i) {
+        ptrArr[i] = g.ptrs[i];
+        dirArr[i] = g.dirs[i];
+        int gidx = ptrArr[i] * (SDF_BLOCK_SIZE * SDF_BLOCK_SIZE * SDF_BLOCK_SIZE) + voxelIdx;
+        VoxelData v = d_SDFBlocks[gidx];
+        if (v.weight == 0) {
+            ok[i] = false;
+            continue;
+        }
+        ok[i] = true;
+        sdf[i] = v.sdf;
+        wf[i] = (float)v.weight;
+        col[i] = v.color;
+    }
+
+    int nValid = 0;
+    for (int i = 0; i < n; ++i)
+        if (ok[i]) ++nValid;
+    if (nValid < 2) return;
+
+    float3 blockOrigin = make_float3(
+        g.blockPos.x * SDF_BLOCK_SIZE * voxelSize,
+        g.blockPos.y * SDF_BLOCK_SIZE * voxelSize,
+        g.blockPos.z * SDF_BLOCK_SIZE * voxelSize
+    );
+    int lz = voxelIdx / (SDF_BLOCK_SIZE * SDF_BLOCK_SIZE);
+    int rem = voxelIdx - lz * (SDF_BLOCK_SIZE * SDF_BLOCK_SIZE);
+    int ly = rem / SDF_BLOCK_SIZE;
+    int lx = rem - ly * SDF_BLOCK_SIZE;
+    float3 worldCenter = make_float3(
+        blockOrigin.x + (lx + 0.5f) * voxelSize,
+        blockOrigin.y + (ly + 0.5f) * voxelSize,
+        blockOrigin.z + (lz + 0.5f) * voxelSize
+    );
+
+    float minCos = 1.0f;
+    int pairCount = 0;
+    for (int a = 0; a < n; ++a) {
+        if (!ok[a]) continue;
+        for (int b = a + 1; b < n; ++b) {
+            if (!ok[b]) continue;
+            float c = blendGradCosineAt(d_hashTable, numBuckets, bucketSize, d_SDFBlocks,
+                                       worldCenter, voxelSize, dirArr[a], dirArr[b]);
+            if (c < -0.5f) return;
+            minCos = fminf(minCos, c);
+            ++pairCount;
+        }
+    }
+    if (pairCount == 0 || minCos < kBlendMinGradCos) return;
+
+    float wSum = 0.0f;
+    float sdfNum = 0.0f;
+    float cr = 0.0f, cg = 0.0f, cb = 0.0f;
+    for (int i = 0; i < n; ++i) {
+        if (!ok[i]) continue;
+        wSum += wf[i];
+        sdfNum += wf[i] * sdf[i];
+        cr += wf[i] * (float)col[i].x;
+        cg += wf[i] * (float)col[i].y;
+        cb += wf[i] * (float)col[i].z;
+    }
+    if (wSum < 1e-6f) return;
+    float newSdf = sdfNum / wSum;
+    int ir = (int)(cr / wSum + 0.5f);
+    int ig = (int)(cg / wSum + 0.5f);
+    int ib = (int)(cb / wSum + 0.5f);
+    if (ir < 0) ir = 0;
+    else if (ir > 255) ir = 255;
+    if (ig < 0) ig = 0;
+    else if (ig > 255) ig = 255;
+    if (ib < 0) ib = 0;
+    else if (ib > 255) ib = 255;
+    int wInt = (int)(wSum / (float)nValid + 0.5f);
+    if (wInt > 255) wInt = 255;
+    if (wInt < 0) wInt = 0;
+    unsigned char newW = (unsigned char)wInt;
+
+    for (int i = 0; i < n; ++i) {
+        if (!ok[i]) continue;
+        int gidx = ptrArr[i] * (SDF_BLOCK_SIZE * SDF_BLOCK_SIZE * SDF_BLOCK_SIZE) + voxelIdx;
+        VoxelData& dst = d_SDFBlocks[gidx];
+        dst.sdf = newSdf;
+        dst.color = make_uchar3((unsigned char)ir, (unsigned char)ig, (unsigned char)ib);
+        dst.weight = newW;
+    }
+}
+
+__global__ void sumCompactifiedSlotWeightsKernel(const HashSlot* compact, int nSlots, const VoxelData* blocks, float* outSums) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= nSlots) return;
+    int ptr = compact[i].ptr;
+    if (ptr < 0) {
+        outSums[i] = 0.0f;
+        return;
+    }
+    int base = ptr * (SDF_BLOCK_SIZE * SDF_BLOCK_SIZE * SDF_BLOCK_SIZE);
+    float s = 0.0f;
+    for (int k = 0; k < SDF_BLOCK_SIZE * SDF_BLOCK_SIZE * SDF_BLOCK_SIZE; ++k) {
+        s += (float)blocks[base + k].weight;
+    }
+    outSums[i] = s;
+}
+
+extern "C" float blendDirectionalSDFPassCUDA(CUDAHashRef& hashData, const Params& params) {
+    int numActive = 0;
+    cudaError_t e0 = cudaMemcpy(&numActive, hashData.d_hashCompactifiedCounter, sizeof(int), cudaMemcpyDeviceToHost);
+    if (e0 != cudaSuccess || numActive <= 0) return 0.0f;
+
+    std::vector<HashSlot> slots(static_cast<size_t>(numActive));
+    cudaError_t e1 = cudaMemcpy(slots.data(), hashData.d_CompactifiedHashTable,
+                                sizeof(HashSlot) * static_cast<size_t>(numActive), cudaMemcpyDeviceToHost);
+    if (e1 != cudaSuccess) return 0.0f;
+
+    using Key = std::tuple<int, int, int>;
+    std::map<Key, std::vector<std::pair<int, unsigned char>>> spatialToSlots;
+    for (int i = 0; i < numActive; ++i) {
+        const HashSlot& s = slots[static_cast<size_t>(i)];
+        if (s.ptr == HASH_SLOT_FREE) continue;
+        Key k(s.pos.x, s.pos.y, s.pos.z);
+        spatialToSlots[k].push_back({s.ptr, s.dir});
+    }
+
+    std::vector<BlendMultiDirGroup> hostGroups;
+    for (auto& kv : spatialToSlots) {
+        auto& vec = kv.second;
+        if (vec.size() < 2) continue;
+        BlendMultiDirGroup g;
+        g.blockPos = make_int3(std::get<0>(kv.first), std::get<1>(kv.first), std::get<2>(kv.first));
+        int nn = (int)std::min(vec.size(), (size_t)kBlendMaxDirsPerSpatial);
+        g.n = nn;
+        for (int j = 0; j < nn; ++j) {
+            g.ptrs[j] = vec[static_cast<size_t>(j)].first;
+            g.dirs[j] = vec[static_cast<size_t>(j)].second;
+        }
+        hostGroups.push_back(g);
+    }
+
+    if (hostGroups.empty()) return 0.0f;
+
+    BlendMultiDirGroup* d_groups = nullptr;
+    size_t gBytes = sizeof(BlendMultiDirGroup) * hostGroups.size();
+    if (cudaMalloc(&d_groups, gBytes) != cudaSuccess) return 0.0f;
+    if (cudaMemcpy(d_groups, hostGroups.data(), gBytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+        cudaFree(d_groups);
+        return 0.0f;
+    }
+
+    cudaEvent_t ev0, ev1;
+    cudaEventCreate(&ev0);
+    cudaEventCreate(&ev1);
+    cudaEventRecord(ev0);
+
+    int threads = SDF_BLOCK_SIZE * SDF_BLOCK_SIZE * SDF_BLOCK_SIZE;
+    blendDirectionalSDFKernel<<<static_cast<int>(hostGroups.size()), threads>>>(
+        d_groups,
+        static_cast<int>(hostGroups.size()),
+        hashData.d_hashTable,
+        params.hashSlotNum,
+        params.slotSize,
+        hashData.d_SDFBlocks,
+        params.voxelSize
+    );
+
+    cudaEventRecord(ev1);
+    cudaEventSynchronize(ev1);
+    float ms = 0.0f;
+    cudaEventElapsedTime(&ms, ev0, ev1);
+    cudaEventDestroy(ev0);
+    cudaEventDestroy(ev1);
+    cudaFree(d_groups);
+
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        printf("blendDirectionalSDFPassCUDA: kernel error: %s\n", cudaGetErrorString(err));
+        return 0.0f;
+    }
+    return ms;
+}
+
+extern "C" int buildSpatialWinningDirsForExtractionCUDA(const CUDAHashRef& hashData, const Params& params,
+    void** out_d_sortedKeys, void** out_d_sortedDirs, int* outCount) {
+    *out_d_sortedKeys = nullptr;
+    *out_d_sortedDirs = nullptr;
+    *outCount = 0;
+
+    int numActive = 0;
+    if (cudaMemcpy(&numActive, hashData.d_hashCompactifiedCounter, sizeof(int), cudaMemcpyDeviceToHost) != cudaSuccess)
+        return 0;
+    if (numActive <= 0) return 1;
+
+    std::vector<HashSlot> slots(static_cast<size_t>(numActive));
+    if (cudaMemcpy(slots.data(), hashData.d_CompactifiedHashTable,
+                   sizeof(HashSlot) * static_cast<size_t>(numActive), cudaMemcpyDeviceToHost) != cudaSuccess)
+        return 0;
+
+    float* d_sums = nullptr;
+    if (cudaMalloc(&d_sums, sizeof(float) * static_cast<size_t>(numActive)) != cudaSuccess) return 0;
+
+    int tpb = 256;
+    int nb = (numActive + tpb - 1) / tpb;
+    sumCompactifiedSlotWeightsKernel<<<nb, tpb>>>(hashData.d_CompactifiedHashTable, numActive, hashData.d_SDFBlocks, d_sums);
+
+    std::vector<float> sums(static_cast<size_t>(numActive));
+    if (cudaMemcpy(sums.data(), d_sums, sizeof(float) * static_cast<size_t>(numActive), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        cudaFree(d_sums);
+        return 0;
+    }
+    cudaFree(d_sums);
+
+    using Key = std::tuple<int, int, int>;
+    std::map<Key, std::pair<unsigned char, float>> best;
+    for (int i = 0; i < numActive; ++i) {
+        const HashSlot& s = slots[static_cast<size_t>(i)];
+        if (s.ptr == HASH_SLOT_FREE) continue;
+        float sc = sums[static_cast<size_t>(i)];
+        Key k(s.pos.x, s.pos.y, s.pos.z);
+        auto it = best.find(k);
+        if (it == best.end() || sc > it->second.second ||
+            (sc == it->second.second && s.dir < it->second.first)) {
+            best[k] = {s.dir, sc};
+        }
+    }
+
+    std::vector<int3> keys;
+    std::vector<unsigned char> dirs;
+    keys.reserve(best.size());
+    dirs.reserve(best.size());
+    for (const auto& kv : best) {
+        keys.push_back(make_int3(std::get<0>(kv.first), std::get<1>(kv.first), std::get<2>(kv.first)));
+        dirs.push_back(kv.second.first);
+    }
+
+    struct Ord {
+        const std::vector<int3>* pk;
+        bool operator()(int a, int b) const {
+            const int3& A = (*pk)[static_cast<size_t>(a)];
+            const int3& B = (*pk)[static_cast<size_t>(b)];
+            if (A.x != B.x) return A.x < B.x;
+            if (A.y != B.y) return A.y < B.y;
+            return A.z < B.z;
+        }
+    };
+    std::vector<int> order(keys.size());
+    for (size_t i = 0; i < order.size(); ++i) order[i] = (int)i;
+    Ord ord{&keys};
+    std::sort(order.begin(), order.end(), ord);
+
+    int M = (int)keys.size();
+    if (M == 0) return 1;
+
+    std::vector<int3> skeys(static_cast<size_t>(M));
+    std::vector<unsigned char> sdirs(static_cast<size_t>(M));
+    for (int i = 0; i < M; ++i) {
+        int o = order[static_cast<size_t>(i)];
+        skeys[static_cast<size_t>(i)] = keys[static_cast<size_t>(o)];
+        sdirs[static_cast<size_t>(i)] = dirs[static_cast<size_t>(o)];
+    }
+
+    int3* d_k = nullptr;
+    unsigned char* d_d = nullptr;
+    if (cudaMalloc(&d_k, sizeof(int3) * static_cast<size_t>(M)) != cudaSuccess) return 0;
+    if (cudaMalloc(&d_d, sizeof(unsigned char) * static_cast<size_t>(M)) != cudaSuccess) {
+        cudaFree(d_k);
+        return 0;
+    }
+    if (cudaMemcpy(d_k, skeys.data(), sizeof(int3) * static_cast<size_t>(M), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(d_d, sdirs.data(), sizeof(unsigned char) * static_cast<size_t>(M), cudaMemcpyHostToDevice) != cudaSuccess) {
+        cudaFree(d_k);
+        cudaFree(d_d);
+        return 0;
+    }
+
+    *out_d_sortedKeys = d_k;
+    *out_d_sortedDirs = d_d;
+    *outCount = M;
+    (void)params;
+    return 1;
+}
+
+#else // !VOXELSG_HASH_4D
+
+extern "C" float blendDirectionalSDFPassCUDA(CUDAHashRef&, const Params&) {
+    return 0.0f;
+}
+
+extern "C" int buildSpatialWinningDirsForExtractionCUDA(const CUDAHashRef&, const Params&,
+    void** out_d_sortedKeys, void** out_d_sortedDirs, int* outCount) {
+    *out_d_sortedKeys = nullptr;
+    *out_d_sortedDirs = nullptr;
+    *outCount = 0;
+    return 1;
+}
+
+#endif

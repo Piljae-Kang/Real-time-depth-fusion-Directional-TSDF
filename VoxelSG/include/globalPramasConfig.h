@@ -157,6 +157,13 @@ public:
     bool g_timingsDetailledEnabled;
     bool g_timingsDetailledEnabledOurs;
     bool g_timingsTotalEnabled;
+    /**
+     * Verbose pipeline logging (integration VOXELSG_LOG_VERBOSE, GPU mem, streaming,
+     * ray cast, voxelSG frame prints, allocation console lines). Off for quiet / perf runs.
+     */
+    bool g_debugVerbose;
+    /** Append integration_timing_log.txt (kernel stage ms) under output directory. */
+    bool g_perfLogIntegration;
     bool g_garbageCollectionEnabled;
     unsigned int g_garbageCollectionStarve;
     int g_warpingMode;

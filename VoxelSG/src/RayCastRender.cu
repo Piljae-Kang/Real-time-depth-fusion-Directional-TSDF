@@ -1,8 +1,33 @@
 #include <cuda_runtime.h>
 #include <device_launch_parameters.h>
 #include <cstdio>
+#include <cmath>
 #include "../include/CUDAHashRef.h"
 #include "../include/VoxelScene.h"
+
+// Host: 6-axis bin matching integration / VoxelScene.cu (world vector, not necessarily unit).
+static unsigned char hostDirectionBinFromVector(float nx, float ny, float nz) {
+    float ax = fabsf(nx);
+    float ay = fabsf(ny);
+    float az = fabsf(nz);
+    if (ax >= ay && ax >= az) return (nx >= 0.0f) ? 0u : 1u;
+    if (ay >= ax && ay >= az) return (ny >= 0.0f) ? 2u : 3u;
+    return (nz >= 0.0f) ? 4u : 5u;
+}
+
+/** Camera +Z in world = pose R * (0,0,1) = third column of row-major 4x4 (indices 2,6,10). Use -Z for "into scene" slab. */
+static unsigned char hostHashDirBinOppositeCameraForward(const float* cam4x4RowMajor) {
+    if (!cam4x4RowMajor) return (unsigned char)VOXELSG_HASH_DEFAULT_DIR;
+    float fx = cam4x4RowMajor[2];
+    float fy = cam4x4RowMajor[6];
+    float fz = cam4x4RowMajor[10];
+    float len = sqrtf(fx * fx + fy * fy + fz * fz);
+    if (len < 1e-8f) return (unsigned char)VOXELSG_HASH_DEFAULT_DIR;
+    fx = -fx / len;
+    fy = -fy / len;
+    fz = -fz / len;
+    return hostDirectionBinFromVector(fx, fy, fz);
+}
 
 // (Removed unused RayCastParams constant memory from expert code)
 
@@ -52,6 +77,24 @@ __device__ __forceinline__ unsigned int hashBlockCoordinateRC(int3 blockCoord) {
     return h;
 }
 
+__device__ __forceinline__ unsigned int hashBlockCoordinateRC4D(int3 blockCoord, unsigned char dir) {
+    unsigned int h = (unsigned int)(blockCoord.x * 73856093) ^
+                     (unsigned int)(blockCoord.y * 19349663) ^
+                     (unsigned int)(blockCoord.z * 83492791) ^
+                     ((unsigned int)dir * 2654435761u);
+    return h;
+}
+
+__device__ __forceinline__ bool hashSlotMatchesRC(const HashSlot& slot, const int3& blockCoord, unsigned char dir) {
+    if (slot.ptr == -1) return false;
+#if VOXELSG_HASH_4D
+    return (slot.pos.x == blockCoord.x && slot.pos.y == blockCoord.y && slot.pos.z == blockCoord.z && slot.dir == dir);
+#else
+    (void)dir;
+    return (slot.pos.x == blockCoord.x && slot.pos.y == blockCoord.y && slot.pos.z == blockCoord.z);
+#endif
+}
+
 __device__ VoxelData getVoxel(
     const HashSlot* d_hashTable,
     int numBuckets,
@@ -59,15 +102,23 @@ __device__ VoxelData getVoxel(
     int totalHashSize,
     VoxelData* d_SDFBlocks,
     const float3& worldPos,
-    float voxelSize
+    float voxelSize,
+    unsigned char hashDirBin
 ) {
     // Compute exact block and local coords like integration/allocation
     int3 vpos = worldToVirtualVoxelPos(worldPos, voxelSize);
     int3 blockCoord = virtualVoxelPosToSDFBlock(vpos);
     int3 local = virtualVoxelPosToLocal(vpos);
     
-    // Hash to bucket
+    // Hash to bucket (4D: dir-specific bucket chain)
+#if VOXELSG_HASH_4D
+    const unsigned char dirForMatch = hashDirBin;
+    unsigned int bucketId = hashBlockCoordinateRC4D(blockCoord, dirForMatch) % numBuckets;
+#else
+    (void)hashDirBin;
+    const unsigned char dirForMatch = (unsigned char)VOXELSG_HASH_DEFAULT_DIR;
     unsigned int bucketId = hashBlockCoordinateRC(blockCoord) % numBuckets;
+#endif
     unsigned int hp = bucketId * bucketSize;
 
     //if (hp != 1284370) {
@@ -84,7 +135,7 @@ __device__ VoxelData getVoxel(
 
         if (slot.ptr == -1) continue;
 
-        if (slot.pos.x == blockCoord.x && slot.pos.y == blockCoord.y && slot.pos.z == blockCoord.z) {
+        if (hashSlotMatchesRC(slot, blockCoord, dirForMatch)) {
             int voxelIdx = local.x + local.y * SDF_BLOCK_SIZE + local.z * (SDF_BLOCK_SIZE * SDF_BLOCK_SIZE);
 
             //printf("---------------\n");
@@ -120,6 +171,29 @@ __device__ VoxelData getVoxel(
     return empty;
 }
 
+#if VOXELSG_HASH_4D
+__device__ int rcCmpInt3(int3 a, int3 b) {
+    if (a.x != b.x) return (a.x < b.x) ? -1 : 1;
+    if (a.y != b.y) return (a.y < b.y) ? -1 : 1;
+    if (a.z != b.z) return (a.z < b.z) ? -1 : 1;
+    return 0;
+}
+
+/** Binary search: sorted keys by (x,y,z). Returns 255 if not found. */
+__device__ unsigned char rcLookupWinningDir(int3 p, const int3* keys, const unsigned char* dirs, int M) {
+    if (!keys || !dirs || M <= 0) return 255;
+    int lo = 0, hi = M - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) >> 1;
+        int c = rcCmpInt3(keys[mid], p);
+        if (c == 0) return dirs[mid];
+        if (c < 0) lo = mid + 1;
+        else hi = mid - 1;
+    }
+    return 255;
+}
+#endif
+
 /**
  * Trilinear interpolation for SDF sampling (from expert code)
  * Samples 8 surrounding voxels and interpolates SDF and color values
@@ -133,7 +207,8 @@ __device__ bool trilinearInterpolationSimpleFastFast(
     const float3& worldPos,
     float& dist,
     uchar3& color,
-    float voxelSize
+    float voxelSize,
+    unsigned char hashDirBin
 ) {
     // Calculate dual grid position (shifted by half voxel)
     const float offset = voxelSize;
@@ -176,7 +251,7 @@ __device__ bool trilinearInterpolationSimpleFastFast(
 
 
         // Get voxel at this position (reverted)
-        VoxelData voxel = getVoxel(d_hashTable, numBuckets, bucketSize, totalHashSize, d_SDFBlocks, offsetPos, voxelSize);
+        VoxelData voxel = getVoxel(d_hashTable, numBuckets, bucketSize, totalHashSize, d_SDFBlocks, offsetPos, voxelSize, hashDirBin);
         if (voxel.weight == 0) {
             continue;
         }
@@ -238,7 +313,8 @@ __device__ bool findIntersectionBisection(
     float d1, float r1,
     float& alpha,
     uchar3& color,
-    float voxelSize
+    float voxelSize,
+    unsigned char hashDirBin
 ) {
     float a = r0; float aDist = d0;
     float b = r1; float bDist = d1;
@@ -255,7 +331,7 @@ __device__ bool findIntersectionBisection(
             worldCamPos.z + c * worldDir.z
         );
         if (!trilinearInterpolationSimpleFastFast(d_hashTable, numBuckets, bucketSize, totalHashSize, d_SDFBlocks, 
-                                                 samplePos, cDist, color, voxelSize)) {
+                                                 samplePos, cDist, color, voxelSize, hashDirBin)) {
             return false;
         }
         
@@ -292,7 +368,8 @@ __device__ void traverseCoarseGridSimpleSampleAll(
     float minDepth, float maxDepth,
     float voxelSize,
     int* d_rayHitCount,
-    int* d_rayMissCount
+    int* d_rayMissCount,
+    unsigned char hashDirBin
 ) {
     // Last Sample
     float lastSdf = 0.0f;
@@ -317,7 +394,7 @@ __device__ void traverseCoarseGridSimpleSampleAll(
         //printf("%f %f %f\n", currentPosWorld.x, currentPosWorld.y, currentPosWorld.z);
         
         if (trilinearInterpolationSimpleFastFast(d_hashTable, numBuckets, bucketSize, totalHashSize, d_SDFBlocks,
-                                                currentPosWorld, dist, color, voxelSize)) {
+                                                currentPosWorld, dist, color, voxelSize, hashDirBin)) {
             if (lastWeight > 0 && lastSdf < 0.0f && dist > 0.0f) {
 
                 //printf("-----------------------------\n");
@@ -331,7 +408,7 @@ __device__ void traverseCoarseGridSimpleSampleAll(
                 uchar3 color2;
                 bool b = findIntersectionBisection(d_hashTable, numBuckets, bucketSize, totalHashSize, d_SDFBlocks,
                                                    worldCamPos, worldDir, lastSdf, lastAlpha,
-                                                   dist, rayCurrent, alpha, color2, voxelSize);
+                                                   dist, rayCurrent, alpha, color2, voxelSize, hashDirBin);
                 
                 float3 currentIso = make_float3(
                     worldCamPos.x + alpha * worldDir.x,
@@ -424,7 +501,8 @@ __global__ void renderKernel(
     int bucketSize,
     int totalHashSize,
     int* d_rayHitCount,
-    int* d_rayMissCount
+    int* d_rayMissCount,
+    unsigned char hashDirBin
 ) {
     const unsigned int x = blockIdx.x * blockDim.x + threadIdx.x;
     const unsigned int y = blockIdx.y * blockDim.y + threadIdx.y;
@@ -511,7 +589,8 @@ __global__ void renderKernel(
             make_int3(x, y, 1), minInterval, maxInterval,
             d_depth, d_depth4, d_colors, d_normals,
             width, height, minDepth, maxDepth, voxelSize,
-            d_rayHitCount, d_rayMissCount
+            d_rayHitCount, d_rayMissCount,
+            hashDirBin
         );
     }
 }
@@ -541,21 +620,35 @@ extern "C" void rayCastRenderCUDA(
     int bucketSize,
     int totalHashSize
 ) {
-    printf("rayCastRenderCUDA: Starting ray casting...\n");
-    printf("  Image size: %dx%d\n", width, height);
-    printf("  Depth range: [%.3f, %.3f]\n", minDepth, maxDepth);
-    
+    if (GlobalParamsConfig::get().g_debugVerbose) {
+        printf("rayCastRenderCUDA: Starting ray casting...\n");
+        printf("  Image size: %dx%d\n", width, height);
+        printf("  Depth range: [%.3f, %.3f]\n", minDepth, maxDepth);
+    }
+
     // Get number of active blocks
     int numActiveBlocks = 0;
     cudaMemcpy(&numActiveBlocks, hashData.d_hashCompactifiedCounter,
                sizeof(int), cudaMemcpyDeviceToHost);
     
     if (numActiveBlocks == 0) {
-        printf("  No active blocks to render!\n");
+        if (GlobalParamsConfig::get().g_debugVerbose) {
+            printf("  No active blocks to render!\n");
+        }
         return;
     }
     
-    printf("  Active blocks: %d\n", numActiveBlocks);
+    if (GlobalParamsConfig::get().g_debugVerbose) {
+        printf("  Active blocks: %d\n", numActiveBlocks);
+    }
+
+    float hCam4x4[16];
+    cudaMemcpy(hCam4x4, cameraTransform, sizeof(hCam4x4), cudaMemcpyDeviceToHost);
+#if VOXELSG_HASH_4D
+    unsigned char hashDirBin = hostHashDirBinOppositeCameraForward(hCam4x4);
+#else
+    unsigned char hashDirBin = (unsigned char)VOXELSG_HASH_DEFAULT_DIR;
+#endif
     
     // Allocate debug counters
     int* d_rayHitCount = nullptr;
@@ -592,7 +685,8 @@ extern "C" void rayCastRenderCUDA(
         bucketSize,
         totalHashSize,
         d_rayHitCount,
-        d_rayMissCount
+        d_rayMissCount,
+        hashDirBin
     );
     
     // Check for errors
@@ -609,11 +703,13 @@ extern "C" void rayCastRenderCUDA(
     cudaMemcpy(&rayHitCount, d_rayHitCount, sizeof(int), cudaMemcpyDeviceToHost);
     cudaMemcpy(&rayMissCount, d_rayMissCount, sizeof(int), cudaMemcpyDeviceToHost);
     
-    printf("rayCastRenderCUDA: Ray casting completed!\n");
-    printf("  Pixels with surface found: %d (%.1f%%)\n", rayHitCount, 
-           (width * height > 0) ? (float)rayHitCount / (width * height) * 100.0f : 0.0f);
-    printf("  Pixels without surface: %d (%.1f%%)\n", rayMissCount,
-           (width * height > 0) ? (float)rayMissCount / (width * height) * 100.0f : 0.0f);
+    if (GlobalParamsConfig::get().g_debugVerbose) {
+        printf("rayCastRenderCUDA: Ray casting completed!\n");
+        printf("  Pixels with surface found: %d (%.1f%%)\n", rayHitCount,
+               (width * height > 0) ? (float)rayHitCount / (width * height) * 100.0f : 0.0f);
+        printf("  Pixels without surface: %d (%.1f%%)\n", rayMissCount,
+               (width * height > 0) ? (float)rayMissCount / (width * height) * 100.0f : 0.0f);
+    }
     
     cudaFree(d_rayHitCount);
     cudaFree(d_rayMissCount);
@@ -633,7 +729,8 @@ __device__ float3 computeNormalFromSDF(
     int totalHashSize,
     VoxelData* d_SDFBlocks,
     const float3& worldPos,
-    float voxelSize
+    float voxelSize,
+    unsigned char hashDirBin
 ) {
     const float eps = voxelSize * 0.5f;
     
@@ -642,8 +739,8 @@ __device__ float3 computeNormalFromSDF(
     // X gradient
     float3 posX = make_float3(worldPos.x + eps, worldPos.y, worldPos.z);
     float3 posXNeg = make_float3(worldPos.x - eps, worldPos.y, worldPos.z);
-    VoxelData voxX = getVoxel(d_hashTable, numBuckets, bucketSize, totalHashSize, d_SDFBlocks, posX, voxelSize);
-    VoxelData voxXNeg = getVoxel(d_hashTable, numBuckets, bucketSize, totalHashSize, d_SDFBlocks, posXNeg, voxelSize);
+    VoxelData voxX = getVoxel(d_hashTable, numBuckets, bucketSize, totalHashSize, d_SDFBlocks, posX, voxelSize, hashDirBin);
+    VoxelData voxXNeg = getVoxel(d_hashTable, numBuckets, bucketSize, totalHashSize, d_SDFBlocks, posXNeg, voxelSize, hashDirBin);
     if (voxX.weight > 0 && voxXNeg.weight > 0) {
         grad.x = (voxX.sdf - voxXNeg.sdf) / (2.0f * eps);
     }
@@ -651,8 +748,8 @@ __device__ float3 computeNormalFromSDF(
     // Y gradient
     float3 posY = make_float3(worldPos.x, worldPos.y + eps, worldPos.z);
     float3 posYNeg = make_float3(worldPos.x, worldPos.y - eps, worldPos.z);
-    VoxelData voxY = getVoxel(d_hashTable, numBuckets, bucketSize, totalHashSize, d_SDFBlocks, posY, voxelSize);
-    VoxelData voxYNeg = getVoxel(d_hashTable, numBuckets, bucketSize, totalHashSize, d_SDFBlocks, posYNeg, voxelSize);
+    VoxelData voxY = getVoxel(d_hashTable, numBuckets, bucketSize, totalHashSize, d_SDFBlocks, posY, voxelSize, hashDirBin);
+    VoxelData voxYNeg = getVoxel(d_hashTable, numBuckets, bucketSize, totalHashSize, d_SDFBlocks, posYNeg, voxelSize, hashDirBin);
     if (voxY.weight > 0 && voxYNeg.weight > 0) {
         grad.y = (voxY.sdf - voxYNeg.sdf) / (2.0f * eps);
     }
@@ -660,8 +757,8 @@ __device__ float3 computeNormalFromSDF(
     // Z gradient
     float3 posZ = make_float3(worldPos.x, worldPos.y, worldPos.z + eps);
     float3 posZNeg = make_float3(worldPos.x, worldPos.y, worldPos.z - eps);
-    VoxelData voxZ = getVoxel(d_hashTable, numBuckets, bucketSize, totalHashSize, d_SDFBlocks, posZ, voxelSize);
-    VoxelData voxZNeg = getVoxel(d_hashTable, numBuckets, bucketSize, totalHashSize, d_SDFBlocks, posZNeg, voxelSize);
+    VoxelData voxZ = getVoxel(d_hashTable, numBuckets, bucketSize, totalHashSize, d_SDFBlocks, posZ, voxelSize, hashDirBin);
+    VoxelData voxZNeg = getVoxel(d_hashTable, numBuckets, bucketSize, totalHashSize, d_SDFBlocks, posZNeg, voxelSize, hashDirBin);
     if (voxZ.weight > 0 && voxZNeg.weight > 0) {
         grad.z = (voxZ.sdf - voxZNeg.sdf) / (2.0f * eps);
     }
@@ -695,7 +792,12 @@ __global__ void kernelExtractSurfacePoints(
     float4* d_outputColors,
     float4* d_outputNormals,
     int maxPoints,
-    int* d_pointCount
+    int* d_pointCount,
+    int requiredHashDirBin,
+    const int3* d_spatialWinKeys,
+    const unsigned char* d_spatialWinDirs,
+    int numSpatialWin,
+    int useSpatialRepDir
 ) {
     int slotIdx = blockIdx.x * blockDim.x + threadIdx.x;
     
@@ -705,6 +807,30 @@ __global__ void kernelExtractSurfacePoints(
     
     // Skip empty slots
     if (slot.ptr == -1) return;
+
+#if VOXELSG_HASH_4D
+    if (requiredHashDirBin >= 0 && requiredHashDirBin <= 5 && slot.dir != (unsigned char)requiredHashDirBin) {
+        return;
+    }
+    const unsigned char lookupDir = (requiredHashDirBin >= 0 && requiredHashDirBin <= 5)
+        ? (unsigned char)requiredHashDirBin
+        : slot.dir;
+#else
+    const unsigned char lookupDir = (unsigned char)VOXELSG_HASH_DEFAULT_DIR;
+    (void)requiredHashDirBin;
+#endif
+
+#if VOXELSG_HASH_4D
+    if (useSpatialRepDir && d_spatialWinKeys && d_spatialWinDirs && numSpatialWin > 0 && requiredHashDirBin < 0) {
+        unsigned char wdir = rcLookupWinningDir(slot.pos, d_spatialWinKeys, d_spatialWinDirs, numSpatialWin);
+        if (wdir != 255 && slot.dir != wdir) return;
+    }
+#else
+    (void)d_spatialWinKeys;
+    (void)d_spatialWinDirs;
+    (void)numSpatialWin;
+    (void)useSpatialRepDir;
+#endif
     
     // Get block position (SDF block coordinates)
     int3 blockPos = slot.pos;
@@ -763,10 +889,10 @@ __global__ void kernelExtractSurfacePoints(
                     make_float3(0.0f, 0.0f, -1.0f)
                 };
                 
-                for (int dir = 0; dir < 6; dir++) {
-                    int nx = x + offsets[dir][0];
-                    int ny = y + offsets[dir][1];
-                    int nz = z + offsets[dir][2];
+                for (int nbr = 0; nbr < 6; nbr++) {
+                    int nx = x + offsets[nbr][0];
+                    int ny = y + offsets[nbr][1];
+                    int nz = z + offsets[nbr][2];
                     
                     // Check if neighbor is within block bounds
                     if (nx < 0 || nx >= SDF_BLOCK_SIZE ||
@@ -774,12 +900,12 @@ __global__ void kernelExtractSurfacePoints(
                         nz < 0 || nz >= SDF_BLOCK_SIZE) {
                         // Neighbor is in different block - need to query via hash table
                         float3 neighborPos = make_float3(
-                            voxelCenter.x + directions[dir].x * voxelSize,
-                            voxelCenter.y + directions[dir].y * voxelSize,
-                            voxelCenter.z + directions[dir].z * voxelSize
+                            voxelCenter.x + directions[nbr].x * voxelSize,
+                            voxelCenter.y + directions[nbr].y * voxelSize,
+                            voxelCenter.z + directions[nbr].z * voxelSize
                         );
                         VoxelData neighborVoxel = getVoxel(d_hashTable, numBuckets, bucketSize, totalHashSize,
-                                                           d_SDFBlocks, neighborPos, voxelSize);
+                                                           d_SDFBlocks, neighborPos, voxelSize, lookupDir);
                         if (neighborVoxel.weight == 0) continue;
                         
                         // Check for zero-crossing: different signs
@@ -788,9 +914,9 @@ __global__ void kernelExtractSurfacePoints(
                             // Linear interpolation to find SDF=0 position
                             float t = voxel.sdf / (voxel.sdf - neighborVoxel.sdf);
                             float3 zeroPos = make_float3(
-                                voxelCenter.x + directions[dir].x * voxelSize * t,
-                                voxelCenter.y + directions[dir].y * voxelSize * t,
-                                voxelCenter.z + directions[dir].z * voxelSize * t
+                                voxelCenter.x + directions[nbr].x * voxelSize * t,
+                                voxelCenter.y + directions[nbr].y * voxelSize * t,
+                                voxelCenter.z + directions[nbr].z * voxelSize * t
                             );
                             accumulatedPos.x += zeroPos.x;
                             accumulatedPos.y += zeroPos.y;
@@ -810,9 +936,9 @@ __global__ void kernelExtractSurfacePoints(
                             // Linear interpolation to find SDF=0 position
                             float t = voxel.sdf / (voxel.sdf - neighborVoxel.sdf);
                             float3 zeroPos = make_float3(
-                                voxelCenter.x + directions[dir].x * voxelSize * t,
-                                voxelCenter.y + directions[dir].y * voxelSize * t,
-                                voxelCenter.z + directions[dir].z * voxelSize * t
+                                voxelCenter.x + directions[nbr].x * voxelSize * t,
+                                voxelCenter.y + directions[nbr].y * voxelSize * t,
+                                voxelCenter.z + directions[nbr].z * voxelSize * t
                             );
                             accumulatedPos.x += zeroPos.x;
                             accumulatedPos.y += zeroPos.y;
@@ -842,7 +968,7 @@ __global__ void kernelExtractSurfacePoints(
                 // Compute normal from SDF gradient (for output, not for position calculation)
                 float3 normal = computeNormalFromSDF(
                     d_hashTable, numBuckets, bucketSize, totalHashSize,
-                    d_SDFBlocks, isoPos, voxelSize
+                    d_SDFBlocks, isoPos, voxelSize, lookupDir
                 );
                 
                 // Atomically get next output index
@@ -880,7 +1006,12 @@ extern "C" void extractSurfacePointsCUDA(
     float4* d_outputColors,
     float4* d_outputNormals,
     int maxPoints,
-    int* d_pointCount
+    int* d_pointCount,
+    int requiredHashDirBin,
+    const int3* d_spatialWinKeys,
+    const unsigned char* d_spatialWinDirs,
+    int numSpatialWin,
+    int useSpatialRepDir
 ) {
     // Reset point count
     cudaMemset(d_pointCount, 0, sizeof(int));
@@ -903,7 +1034,12 @@ extern "C" void extractSurfacePointsCUDA(
         d_outputColors,
         d_outputNormals,
         maxPoints,
-        d_pointCount
+        d_pointCount,
+        requiredHashDirBin,
+        d_spatialWinKeys,
+        d_spatialWinDirs,
+        numSpatialWin,
+        useSpatialRepDir
     );
     
     cudaDeviceSynchronize();

@@ -21,8 +21,8 @@ struct SDFBlock {
 struct SDFBlockInfo {
 
 
-	SDFBlockInfo() : pos(0, 0, 0), ptr(-1) {
-	
+	SDFBlockInfo() : pos(0, 0, 0), ptr(-1),
+		dir((unsigned char)VOXELSG_HASH_DEFAULT_DIR), _pad0(0), _pad1(0), _pad2(0) {
 	}
 
 	SDFBlockInfo(const HashSlot& hashSlot) {
@@ -32,11 +32,18 @@ struct SDFBlockInfo {
 		pos.z = hashSlot.pos.z;
 
 		ptr = hashSlot.ptr;
+		dir = hashSlot.dir;
+		_pad0 = 0;
+		_pad1 = 0;
+		_pad2 = 0;
 	}
 
 	bool operator<(const SDFBlockInfo& other) const {
 		if (pos.x == other.pos.x) {
 			if (pos.y == other.pos.y) {
+				if (pos.z == other.pos.z) {
+					return dir < other.dir;
+				}
 				return pos.z < other.pos.z;
 			}
 			return pos.y < other.pos.y;
@@ -45,12 +52,17 @@ struct SDFBlockInfo {
 	}
 
 	bool operator==(const SDFBlockInfo& other) const {
-		return pos.x == other.pos.x && pos.y == other.pos.y && pos.z == other.pos.z;
+		return pos.x == other.pos.x && pos.y == other.pos.y && pos.z == other.pos.z
+			&& dir == other.dir;
 	}
 
 
 	vec3i pos;
 	int ptr;
+	unsigned char dir;
+	unsigned char _pad0;
+	unsigned char _pad1;
+	unsigned char _pad2;
 
 
 };

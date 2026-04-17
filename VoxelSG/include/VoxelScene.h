@@ -19,9 +19,10 @@ extern "C" void integrateDepthMapCUDA(CUDAHashRef & hashData, const Params & par
     const DepthCameraParams & depthCameraParams);
 
 // New depthmap-based voxel allocation kernels (3-step process)
-// Method 1: Camera direction allocation
+// Method 1: Camera-direction (view ray ± truncation) allocation.
+// normalmap: optional; when VOXELSG_HASH_4D and non-null, HashSlot.dir uses nearest axis bin of world normal.
 extern "C" float allocBlocksFromDepthMapMethod1CUDA(CUDAHashRef & hashData, const Params & params,
-    const float3* depthmap, int width, int height, float truncationDistance,
+    const float3* depthmap, const float3* normalmap, int width, int height, float truncationDistance,
     float3 cameraPos, float* cameraTransform);
 
 // Method 2: Normal direction allocation (for inside surface)
@@ -38,6 +39,17 @@ extern "C" float integrateDepthMapIntoBlocksCUDA(CUDAHashRef & hashData, const P
     int width, int height, float truncationDistance, float3 cameraPos, float* cameraTransform,
     float fx, float fy, float cx, float cy);
 extern "C" float compactifyHashCUDA(CUDAHashRef & hashData, const Params & params);
+
+/** 4D 전용: 같은 (x,y,z) 블록에 여러 dir 슬롯이 있을 때, SDF gradient 정렬이 높은 경우에만 slab 간 SDF/색/가중치를 맞춤(코너는 제외). */
+extern "C" float blendDirectionalSDFPassCUDA(CUDAHashRef & hashData, const Params & params);
+
+/**
+ * 4D 추출용: 공간 블록당 voxel weight 합이 가장 큰 dir을 고른 뒤, 정렬된 (int3 key, dir) 테이블을 GPU에 올림.
+ * 성공 시 *out_d_sortedKeys(int3), *out_d_sortedDirs(uchar)를 cudaMalloc으로 할당하므로 호출측에서 cudaFree 필요.
+ * @return 0 실패, 1 성공 (*outCount==0 이면 테이블 없음 = 자유 추출과 동일)
+ */
+extern "C" int buildSpatialWinningDirsForExtractionCUDA(const CUDAHashRef & hashData, const Params & params,
+    void ** out_d_sortedKeys, void ** out_d_sortedDirs, int * outCount);
 
 extern "C" void resetHasMutexCUDA(CUDAHashRef & hashData, const Params & hashParams);
 

@@ -2,6 +2,7 @@
 #include "../include/scanData.h"
 #include "../include/scanData2.h"
 #include "../include/CustomDepthMapGenerator.h"
+#include "../include/globalPramasConfig.h"
 #include <limits>
 #include <algorithm>
 #include <cmath>
@@ -545,9 +546,15 @@ void VisualizeDepthMapAsPointCloud(const ScanDataLoader& loader, const std::stri
     std::cout << "Depth map to point cloud visualization completed!" << std::endl;
 }
 
-void VisualizeCustomDepthMap(const CustomDepthMapGenerator::GeneratedDepthMap& depthmap, std::string dirPath, std::string depthMapType) {
-    std::cout << "Visualizing custom generated depth map..." << std::endl;
-    std::cout << "Resolution: " << depthmap.width << "x" << depthmap.height << std::endl;
+void VisualizeCustomDepthMap(const CustomDepthMapGenerator::GeneratedDepthMap& depthmap,
+                             std::string dirPath,
+                             std::string depthMapType,
+                             int frameIndex) {
+    const bool vlog = GlobalParamsConfig::get().g_debugVerbose;
+    if (vlog) {
+        std::cout << "Visualizing custom generated depth map..." << std::endl;
+        std::cout << "Resolution: " << depthmap.width << "x" << depthmap.height << std::endl;
+    }
     
     if (depthmap.depthmap.empty()) {
         std::cout << "Error: Empty depth map!" << std::endl;
@@ -599,9 +606,11 @@ void VisualizeCustomDepthMap(const CustomDepthMapGenerator::GeneratedDepthMap& d
         }
     }
     
-    std::cout << "Valid pixels: " << validPixels << "/" << (depthmap.width * depthmap.height) 
-              << " (" << (100.0f * validPixels / (depthmap.width * depthmap.height)) << "%)" << std::endl;
-    std::cout << "Depth range: " << minDepth << " - " << maxDepth << std::endl;
+    if (vlog) {
+        std::cout << "Valid pixels: " << validPixels << "/" << (depthmap.width * depthmap.height)
+                  << " (" << (100.0f * validPixels / (depthmap.width * depthmap.height)) << "%)" << std::endl;
+        std::cout << "Depth range: " << minDepth << " - " << maxDepth << std::endl;
+    }
     
     // Normalize depth image for visualization
     cv::Mat depthNormalized;
@@ -629,26 +638,25 @@ void VisualizeCustomDepthMap(const CustomDepthMapGenerator::GeneratedDepthMap& d
     //cv::imshow("Custom Color Map", colorImage);
     //cv::imshow("Custom Normal Map", normalImage);
 
-    bool write_png = true;
-
-    static int idx = 0;  // 함수 최초 호출 시 0으로 초기화, 이후 유지됨
+    const bool write_png = true;
 
     if (write_png) {
-
-        std::string outputPath = dirPath + "/" + depthMapType +"_depthMap";
+        std::string outputPath = dirPath + "/" + depthMapType + "_depthMap";
         std::string outputPath_ = dirPath + "/" + depthMapType + "_normalMap";
+        std::string outputPathColor = dirPath + "/" + depthMapType + "_colorMap";
 
         if (!fs::exists(outputPath)) {
             fs::create_directories(outputPath);
             fs::create_directories(outputPath_);
+            fs::create_directories(outputPathColor);
         }
 
-        cv::imwrite(outputPath + "/" + std::to_string(idx) + ".png", depthColored);
-        cv::imwrite(outputPath_ + "/" + std::to_string(idx) + ".png", normalImage);
+        const std::string stem = std::to_string(frameIndex) + ".png";
+        cv::imwrite(outputPath + "/" + stem, depthColored);
+        cv::imwrite(outputPath_ + "/" + stem, normalImage);
+        cv::imwrite(outputPathColor + "/" + stem, colorImage);
 
     }
-
-    idx++;
 
     
     //// Also create 3D point cloud visualization

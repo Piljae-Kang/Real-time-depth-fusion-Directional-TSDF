@@ -1,0 +1,31 @@
+[VoxelSG] Streaming 시간 측정 — debugging 폴더에서 보는 법
+================================================================
+
+1) 로그가 생기는 위치
+   - 실행 시 지정한 output 디렉터리 루트에 streaming_timing_log.txt 가 append 됩니다.
+   - 예: VoxelSG/output/20260413_181626/streaming_timing_log.txt
+
+2) 코드에서 누가 기록하나
+   - VoxelSG/src/VoxelStreamingManager.cpp
+   - 함수: logTimingToFile(...)
+   - 형식(TSV): Frame \t Thread \t Function::SubStep \t Time_ms
+   - Thread 이름: MainThread1, AuxiliaryThread1, MainThread2, AuxiliaryThread2
+   - 대부분 CPUTimer(QueryPerformanceCounter) + 필요 시 cudaDeviceSynchronize()
+   - repack/일부 CUDA 래퍼는 VoxelStreamingManager.cu 에서 cudaEvent 로 구간 측정
+
+3) 이 폴더의 도구
+   - analyze_streaming_timing_log.py : 로그 통계 (mean, p95, p99, 스레드/TOTAL별)
+   - timing_report_20260413_181626.txt : output/20260413_181626 로그에 대한 분석 결과
+
+4) 20260413_181626 실행 요약 (streaming_timing_log.txt 기준)
+   - 프레임 수: 0~999 (1000 frames), 총 20808 행
+   - 프레임당 TOTAL 평균 (ms):
+       MainThread1 streamOutFindBlocksOnGPU::TOTAL   mean ~62.1  p95 ~97.4
+       AuxiliaryThread2 streamInCopyToGPUBuffer::TOTAL mean ~30.6 p95 ~51.5
+       MainThread2 streamInInsertToHashTable::TOTAL   mean ~15.9  p95 ~21.6
+       AuxiliaryThread1 streamOutCopyToChunkGrid::TOTAL mean ~6.1   p95 ~7.2
+   - 평균이 큰 세부 단계(참고): streamInFindChunk, save_* 파일 IO, heap 로그 등
+
+5) 다시 분석할 때
+   python analyze_streaming_timing_log.py D:\경로\streaming_timing_log.txt
+   출력을 파일로 남기려면 리다이렉트하거나 timing_report_*.txt 이름으로 저장하면 됩니다.

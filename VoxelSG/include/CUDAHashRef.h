@@ -8,8 +8,24 @@
  * HashSlot: Spatial hash entry structure
  * Stores 3D position and pointer to voxel block
  */
+
+// Hashing mode toggle.
+// - 0 (default): legacy 3D hashing by (x,y,z)
+// - 1: 4D hashing by (x,y,z,dir) where dir is 0..5
+#ifndef VOXELSG_HASH_4D
+#define VOXELSG_HASH_4D 1
+#endif
+
+#ifndef VOXELSG_HASH_DEFAULT_DIR
+#define VOXELSG_HASH_DEFAULT_DIR 0
+#endif
+
 struct HashSlot {
 	int3 pos;      // 3D block position
+	unsigned char dir; // Direction index for 4D hashing (0..5). Kept for forward-compat even in 3D mode.
+	unsigned char _pad0;
+	unsigned char _pad1;
+	unsigned char _pad2;
 	int ptr;       // Pointer to voxel block
 	uint offset;   // Offset in heap
 };

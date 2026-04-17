@@ -1,4 +1,4 @@
-﻿#include <iostream>
+#include <iostream>
 #include "../include/VoxelVisualizer.h"
 #include "../include/globalPramasConfig.h"
 #include "../include/VoxelScene.h"
@@ -17,7 +17,7 @@
 // Enable/Disable streaming functionality
 // Set to 1 to enable multi-threaded streaming (GPU↔CPU block management)
 // Set to 0 to disable streaming (all blocks stay in GPU memory)
-#define ENABLE_STREAMING 0
+#define ENABLE_STREAMING 1
 
 #if ENABLE_STREAMING
 #include "../include/VoxelStreamingManager.h"
@@ -39,7 +39,7 @@ int main() {
 
     // std::string data_name = "scan_20251126_151102.503"; // teeth 3
 
-    std::string data_name = "scan_20251126_195334.652"; // teeth 400 framesssssssssssssssssssssssssssssssssssssssss
+    // std::string data_name = "scan_20251126_195334.652"; // teeth 400 framesssssssssssssssssssssssssssssssssssssssss
 
     // std::string data_name = "scan_20251127_103912.743"; // front teeth 400 frame
 
@@ -48,6 +48,50 @@ int main() {
     // std::string data_name = "scan_20251125_144629.196"; // Thin object
 
     // std::string data_name = "scan_20251125_153835.792"; // Thin object2
+
+
+    // std::string data_name = "scan_20260324_111604.169"; // new thin object
+
+    // std::string data_name = "scan_20260324_161755.581"; // new thin object 2
+
+    // std::string data_name = "scan_20260324_165050.918"; // new thin object 3
+
+    // std::string data_name = "scan_20260324_173248.080"; // corner 1
+
+    // std::string data_name = "scan_20260324_180218.259"; // corner 2
+    
+    // std::string data_name = "scan_20260324_185850.097"; // corner 3
+
+    //std::string data_name = "scan_20260325_084646.901"; // corner 4
+
+    //std::string data_name = "scan_20260325_090830.981"; // thin teeth 1
+
+    //std::string data_name = "scan_20260325_091123.790"; // thin teeth 2
+
+    //std::string data_name = "scan_20260325_092640.687"; // thin teeth 3
+
+    // std::string data_name = "scan_20260325_123201.382"; // thin lid
+    
+    //std::string data_name = "scan_20260325_125957.104"; // thin lid 2
+
+    //std::string data_name = "scan_20260325_131524.912"; // thin lid 3
+
+    // std::string data_name = "scan_20260325_133843.578"; // thin lid 4
+
+
+    //std::string data_name = "scan_20260325_143812.633"; // teeth good 1
+
+    // std::string data_name = "scan_20260325_150706.038"; // teeth good 2
+    // std::string data_name = "scan_20260325_151646.269"; // teeth good 3
+
+    // std::string data_name = "scan_20260325_160816.184"; //teeth good 4
+
+    // std::string data_name = "scan_20260325_162516.669"; // teeth good 5
+
+
+    //std::string data_name = "scan_20260413_180409.648"; // final whole teeth 1000 frame;
+
+     std::string data_name = "scan_20260414_094645.410"; // final whole teeth 1500 frame;
 
     std::string scanDataPath = "C:\\Users\\pjkang\\Desktop\\PLUGIN Release\\PLUGIN Release\\scanData\\" + data_name;
 
@@ -150,6 +194,9 @@ int main() {
     GlobalParamsConfig::get().print();
 
     GlobalParamsConfig::get().g_data_name = data_name;
+    // Quiet console (default): g_debugVerbose=false. Timing TSV file: g_perfLogIntegration=true
+    // Verbose streaming/raycast/frame logs: g_debugVerbose=true
+    // GlobalParamsConfig::get().g_perfLogIntegration = true;
 
     Params params(GlobalParamsConfig::get());
 
@@ -238,7 +285,7 @@ int main() {
             allGeneratedDepthMaps.src_0.push_back(customDepthMap);
 
             // Visualize custom generated depth map
-            VisualizeCustomDepthMap(customDepthMap, runOutputDir, "custom0");
+            VisualizeCustomDepthMap(customDepthMap, runOutputDir, "custom0", i);
 
             // Save custom depth map
             //std::string frameSuffix = "_frame" + std::to_string(i);
@@ -265,7 +312,7 @@ int main() {
             allGeneratedDepthMaps.src_45.push_back(customDepthMap45);
 
             // Visualize 45-degree depth map
-            VisualizeCustomDepthMap(customDepthMap45, runOutputDir, "custom45");
+            VisualizeCustomDepthMap(customDepthMap45, runOutputDir, "custom45", i);
 
             // Save 45-degree depth map
             //std::string frameSuffix = "_frame" + std::to_string(i);
@@ -291,7 +338,7 @@ int main() {
                 allGeneratedDepthMaps.total.push_back(customDepthMapTotal);
 
                 // Visualize total depth map
-                VisualizeCustomDepthMap(customDepthMapTotal, runOutputDir, "custom_total");
+                VisualizeCustomDepthMap(customDepthMapTotal, runOutputDir, "custom_total", i);
 
                 // Save total point cloud as PLY (world coordinates)
                 if (!matrixParams.cameraToWorld0.empty() && i < static_cast<int>(matrixParams.cameraToWorld0.size())) {
@@ -391,6 +438,7 @@ int main() {
 
             for (int i = 0; i < test_idx; i++) {
             //for (int i = 0; i < 20; i++) {
+                const bool pipeLog = GlobalParamsConfig::get().g_debugVerbose;
 
                 if (loader.getPointCloudParams(i).src_0.points.empty()) {
                     std::cerr << "No point cloud data available!" << std::endl;
@@ -418,28 +466,31 @@ int main() {
                 depthWidth = customDepthMap.width;
                 depthHeight = customDepthMap.height;
 
+                if (pipeLog) {
+                    std::cout << "Using camera parameters:" << std::endl;
+                    std::cout << "  fx: " << cameraParams.fx << ", fy: " << cameraParams.fy << std::endl;
+                    std::cout << "  cx: " << cameraParams.cx << ", cy: " << cameraParams.cy << std::endl;
+                }
 
-                std::cout << "Using camera parameters:" << std::endl;
-                std::cout << "  fx: " << cameraParams.fx << ", fy: " << cameraParams.fy << std::endl;
-                std::cout << "  cx: " << cameraParams.cx << ", cy: " << cameraParams.cy << std::endl;
-            
                 // Convert depthmap data to GPU
                 float3* d_depthmap = nullptr;
                 uchar3* d_colormap = nullptr;
                 float3* d_normalmap = nullptr;
 
                 size_t pixelCount = customDepthMap.pointmap.size();
-                std::cout << "-------------------------\n";
-                std::cout << "depth map index : " << i << "\n";
-                std::cout << "Custom depth map sizes:" << std::endl;
-                std::cout << "  pointmap.size(): " << customDepthMap.pointmap.size() << std::endl;
-                std::cout << "  depthmap.size(): " << customDepthMap.depthmap.size() << std::endl;
-                std::cout << "  colormap.size(): " << customDepthMap.colormap.size() << std::endl;
-                std::cout << "  normalmap.size(): " << customDepthMap.normalmap.size() << std::endl;
-                std::cout << "  width x height: " << customDepthMap.width << " x " << customDepthMap.height
-                    << " = " << (customDepthMap.width * customDepthMap.height) << std::endl;
-                std::cout << "Pixel Count (used): " << pixelCount << std::endl;
-                std::cout << "-------------------------\n";
+                if (pipeLog) {
+                    std::cout << "-------------------------\n";
+                    std::cout << "depth map index : " << i << "\n";
+                    std::cout << "Custom depth map sizes:" << std::endl;
+                    std::cout << "  pointmap.size(): " << customDepthMap.pointmap.size() << std::endl;
+                    std::cout << "  depthmap.size(): " << customDepthMap.depthmap.size() << std::endl;
+                    std::cout << "  colormap.size(): " << customDepthMap.colormap.size() << std::endl;
+                    std::cout << "  normalmap.size(): " << customDepthMap.normalmap.size() << std::endl;
+                    std::cout << "  width x height: " << customDepthMap.width << " x " << customDepthMap.height
+                        << " = " << (customDepthMap.width * customDepthMap.height) << std::endl;
+                    std::cout << "Pixel Count (used): " << pixelCount << std::endl;
+                    std::cout << "-------------------------\n";
+                }
 
                     //Check if pixelCount is valid
                 if (pixelCount == 0) {
@@ -469,9 +520,11 @@ int main() {
                     return -1;
                 }
             
-                std::cout << "  GPU memory allocated successfully: d_depthmap=" << (void*)d_depthmap 
-                            << ", d_colormap=" << (void*)d_colormap << ", d_normalmap=" << (void*)d_normalmap << std::endl;
-                    
+                if (pipeLog) {
+                    std::cout << "  GPU memory allocated successfully: d_depthmap=" << (void*)d_depthmap
+                                << ", d_colormap=" << (void*)d_colormap << ", d_normalmap=" << (void*)d_normalmap << std::endl;
+                }
+
                 // Copy data to GPU
                 cudaError_t err4, err5, err6;
 
@@ -490,8 +543,9 @@ int main() {
                 return -1;
                 }
 
-                 std::cout << "  Data copied to GPU successfully" << std::endl;
-                   
+                if (pipeLog) {
+                    std::cout << "  Data copied to GPU successfully" << std::endl;
+                }
 
                 if (!matrixParams.localToCamera.empty() && !matrixParams.cameraToWorld0.empty()) {
 
@@ -521,7 +575,7 @@ int main() {
                     
                     // Streaming radius (same for both stream out and stream in)
                     // Both use sphere center (100m ahead of camera) with the same radius
-                    float streamingRadius = 10.0f;  // 10m radius from sphere center
+                    float streamingRadius = 25.0f;  // 10m radius from sphere center
                     
                     bool useParts = true;  // Use parts for streaming out (divide work across frames)
                     
@@ -534,9 +588,13 @@ int main() {
                     // STREAMING: Stream out blocks from GPU to CPU (before integration)
                     // Main thread: Find blocks to stream out (auxiliary thread will copy to CPU)
                     // (Like expert code: streamOutToCPUPass0GPU is called before integration)
-                    // Stream out uses sphere center (100m ahead) with streamingRadius
+                    // Stream out use
+                    // s sphere center (100m ahead) with streamingRadiusㅛ
+                    // 
                     // ===================================================================
-                    std::cout << "\n=== Streaming Out (GPU->CPU) - Find Blocks ===\n";
+                    if (pipeLog) {
+                        std::cout << "\n=== Streaming Out (GPU->CPU) - Find Blocks ===\n";
+                    }
                     streamingManager.m_frameNumber = i;  // Set frame number for .xyz file naming
                     streamingManager.m_outputDirectory = runOutputDir;  // Set output directory for .xyz files
                     streamingManager.streamOutFindBlocksOnGPU(sphereCenter, streamingRadius, useParts, true);
@@ -547,15 +605,18 @@ int main() {
                     // (Like expert code: streamInToGPUPass1GPU is called before integration)
                     // Stream in uses sphereCenter (100m ahead) with streamInRadius (10m)
                     // ===================================================================
-                    std::cout << "\n=== Streaming In (CPU->GPU) - Insert to Hash ===\n";
+                    if (pipeLog) {
+                        std::cout << "\n=== Streaming In (CPU->GPU) - Insert to Hash ===\n";
+                    }
                     streamingManager.streamInInsertToHashTable(true);
 #endif
                     
-                    // Debug: Check if GPU pointers are valid before calling integrateFromScanData
-                    std::cout << "  Debug: Before integrateFromScanData call:" << std::endl;
-                    std::cout << "    d_depthmap=" << (void*)d_depthmap << ", d_colormap=" << (void*)d_colormap
-                        << ", d_normalmap=" << (void*)d_normalmap << std::endl;
-                    std::cout << "    depthWidth=" << depthWidth << ", depthHeight=" << depthHeight << std::endl;
+                    if (pipeLog) {
+                        std::cout << "  Debug: Before integrateFromScanData call:" << std::endl;
+                        std::cout << "    d_depthmap=" << (void*)d_depthmap << ", d_colormap=" << (void*)d_colormap
+                            << ", d_normalmap=" << (void*)d_normalmap << std::endl;
+                        std::cout << "    depthWidth=" << depthWidth << ", depthHeight=" << depthHeight << std::endl;
+                    }
 
                     scene.integrateFromScanData(
                         d_depthmap, d_colormap, d_normalmap,
@@ -564,15 +625,18 @@ int main() {
                         cameraParams.fx, cameraParams.fy, cameraParams.cx, cameraParams.cy);
 
 
-                    std::cout << "=== Depth Map Integration Complete ===" << std::endl;
-
+                    if (pipeLog) {
+                        std::cout << "=== Depth Map Integration Complete ===" << std::endl;
+                    }
 
 #ifdef ENABLE_RAY_CAST_RENDERING
                     // =============================================================================
                     // Ray Cast Rendering
                     // =============================================================================
 
-                    std::cout << "\n=== Starting Ray Cast Rendering ===" << std::endl;
+                    if (pipeLog) {
+                        std::cout << "\n=== Starting Ray Cast Rendering ===" << std::endl;
+                    }
 
                     // Create ray cast renderer
                     RayCastRender renderer;
@@ -607,7 +671,9 @@ int main() {
                         minDepth = fmaxf(0.01f, minDepth - margin);  // At least 1cm minimum
                         maxDepth += margin;
 
-                        std::cout << "  Calculated depth range: [" << minDepth << ", " << maxDepth << "] meters" << std::endl;
+                        if (pipeLog) {
+                            std::cout << "  Calculated depth range: [" << minDepth << ", " << maxDepth << "] meters" << std::endl;
+                        }
 
                         renderer.render(
                             &scene,
@@ -644,7 +710,7 @@ int main() {
                                 rendered.depthmap[(size_t)i] = (fabsf(v) >= MINF * 0.5f) ? 0.0f : v;
                             }
 
-                            VisualizeCustomDepthMap(rendered, runOutputDir, "rendered");
+                            VisualizeCustomDepthMap(rendered, runOutputDir, "rendered", i);
                         }
 
                         std::string plyOutputPath = runOutputDir + "/raycast_outputs/frame_" + std::to_string(i) + ".ply";
@@ -652,27 +718,63 @@ int main() {
                             std::cerr << "Failed to save raycast point cloud: " << plyOutputPath << std::endl;
                         }
 
-                        // Extract surface points at frame 30
-                        if (i % 10 ==0) {
-                            std::cout << "\n=== Extracting Surface Points at Frame 30 ===" << std::endl;
-                            
-                            // Use wider SDF range to capture more surface points
-                            // -0.05 to 0.05 covers more voxels near the surface
-                            int numPoints = renderer.extractSurfacePoints(&scene, -0.1f, 0.1f, 5);
-                            
+                        // Extract surface points (every 10 frames)
+                        if (i % 2 == 0) {
+                            if (pipeLog) {
+                                std::cout << "\n=== Extracting Surface Points ===" << std::endl;
+                            }
+
+                            constexpr float kSurfMinSdf = -0.1f;
+                            constexpr float kSurfMaxSdf = 0.1f;
+                            constexpr unsigned kMinWeight = 5;
+
+                            // 1) 현재 카메라 시선 반대 bin 한 종류 (레이캐스트와 동일 dir)
+                            int numPoints = renderer.extractSurfacePoints(
+                                &scene, kSurfMinSdf, kSurfMaxSdf, kMinWeight,
+                                cameraPoseMatrix.ptr<float>(0));
+
                             if (numPoints > 0) {
-                                std::string surfacePlyPath = runOutputDir + "/extract_points_from_voxel/surface_points_frame_" + std::to_string(i) + ".ply";
+                                std::string surfacePlyPath =
+                                    runOutputDir + "/extract_points_from_voxel/surface_points_frame_" + std::to_string(i) + ".ply";
                                 if (renderer.saveExtractedSurfacePointsPLY(surfacePlyPath)) {
-                                    std::cout << "Successfully saved " << numPoints << " surface points to " << surfacePlyPath << std::endl;
+                                    if (pipeLog) {
+                                        std::cout << "Saved camera-facing bin: " << numPoints << " pts -> " << surfacePlyPath << std::endl;
+                                    }
                                 } else {
                                     std::cerr << "Failed to save surface points to " << surfacePlyPath << std::endl;
                                 }
                             } else {
-                                std::cerr << "No surface points extracted!" << std::endl;
+                                std::cerr << "No surface points (camera bin)!" << std::endl;
                             }
+
+                            // 2) 방향별(dir 0..5) 추출 + 저장은 4D에서만 수행
+#if VOXELSG_HASH_4D
+                            int perDirCounts[6] = { 0, 0, 0, 0, 0, 0 };
+                            std::string perDirStem = runOutputDir + "/extract_points_from_voxel/surface_per_dir/frame_" +
+                                                     std::to_string(i);
+                            int totalPerDir = renderer.extractSurfacePointsAllDirections(
+                                &scene, perDirCounts, kSurfMinSdf, kSurfMaxSdf, kMinWeight, perDirStem);
+
+                            if (pipeLog) {
+                                std::cout << "Per-direction extraction: total " << totalPerDir << " (dir0..5: ";
+                                for (int d = 0; d < 6; ++d) {
+                                    std::cout << perDirCounts[d] << (d < 5 ? ", " : "");
+                                }
+                                std::cout << ")" << std::endl;
+                            }
+                            if (totalPerDir == 0) {
+                                std::cerr << "No surface points in any direction bin." << std::endl;
+                            }
+#else
+                            if (pipeLog) {
+                                std::cout << "Per-direction extraction is disabled in 3D mode." << std::endl;
+                            }
+#endif
                         }
 
-                        std::cout << "  Rendering completed and depth shown." << std::endl;
+                        if (pipeLog) {
+                            std::cout << "  Rendering completed and depth shown." << std::endl;
+                        }
 
                         delete[] h_outputDepth;
                         delete[] h_outputColor;
@@ -723,11 +825,15 @@ int main() {
     
 #if ENABLE_STREAMING
     // Stop streaming thread before cleanup
-    std::cout << "\n=== Stopping Streaming Thread ===" << std::endl;
+    if (GlobalParamsConfig::get().g_debugVerbose) {
+        std::cout << "\n=== Stopping Streaming Thread ===" << std::endl;
+    }
     streamingManager.stopMultiThreading();
 #endif
-    
-    std::cout << "\n=== Program Completed Successfully ===" << std::endl;
+
+    if (GlobalParamsConfig::get().g_debugVerbose) {
+        std::cout << "\n=== Program Completed Successfully ===" << std::endl;
+    }
 
 
 

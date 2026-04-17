@@ -11,13 +11,82 @@
 #include <fstream>
 #include <sstream>
 #include <filesystem>
+#include <climits>
+#include <iomanip>
+#include <cstdio>
 
 #include "../include/CUDAHashRef.h"
 #include "../include/CUDAHashData.h"
 
+#include "../include/globalPramasConfig.h"
+
+#define STREAM_LOG(...) \
+    do { \
+        if (GlobalParamsConfig::get().g_debugVerbose) { \
+            printf(__VA_ARGS__); \
+        } \
+    } while (0)
+
 // Define to enable saving active blocks to xyz files after streaming in
 // Set to 0 to disable xyz file saving (saves disk I/O)
-#define SAVE_STREAM_IN_ACTIVE_BLOCKS_TO_XYZ 1
+#define SAVE_STREAM_IN_ACTIVE_BLOCKS_TO_XYZ 0
+
+// Time measurement helper class for CPU functions
+class CPUTimer {
+public:
+    CPUTimer() {
+        QueryPerformanceFrequency(&frequency);
+        QueryPerformanceCounter(&startTime);
+        endTime.QuadPart = 0;
+    }
+    
+    void start() {
+        QueryPerformanceCounter(&startTime);
+    }
+    
+    void stop() {
+        QueryPerformanceCounter(&endTime);
+    }
+    
+    double getElapsedMs() const {
+        LARGE_INTEGER elapsed;
+        elapsed.QuadPart = endTime.QuadPart - startTime.QuadPart;
+        return (double)elapsed.QuadPart * 1000.0 / (double)frequency.QuadPart;
+    }
+    
+private:
+    LARGE_INTEGER frequency;
+    LARGE_INTEGER startTime;
+    LARGE_INTEGER endTime;
+};
+
+// Helper function to log timing to file
+static void logTimingToFile(const std::string& outputDir, unsigned int frameNumber, 
+                           const std::string& threadName, const std::string& functionName, 
+                           double elapsedMs, const std::string& kernelOrFunction = "") {
+    if (outputDir.empty()) return;
+    
+    std::filesystem::path logPath = std::filesystem::path(outputDir) / "streaming_timing_log.txt";
+    std::ofstream logFile(logPath, std::ios::app);
+    if (logFile.is_open()) {
+        // Write header on first write (check if file is empty or new)
+        static bool headerWritten = false;
+        static std::string lastOutputDir = "";
+        if (!headerWritten || lastOutputDir != outputDir) {
+            logFile << "Frame\tThread\tFunction::KernelOrSubFunction\tTime_ms\n";
+            headerWritten = true;
+            lastOutputDir = outputDir;
+        }
+        
+        logFile << std::fixed << std::setprecision(4);
+        logFile << frameNumber << "\t" << threadName << "\t" << functionName;
+        if (!kernelOrFunction.empty()) {
+            logFile << "::" << kernelOrFunction;
+        }
+        logFile << "\t" << elapsedMs << "\n";
+        logFile.close();
+    }
+}
 
 // Forward declaration of CUDA functions
 extern "C" void streamOutFindBlocksCUDA_OPTIMIZED(
@@ -66,18 +135,18 @@ extern "C" void streamInHashInitCUDA(
 DWORD WINAPI AuxiliaryStreamingFunc(LPVOID lParam) {
     VoxelStreamingManager* chunkStreamingManager = (VoxelStreamingManager*)lParam;
     
-    printf("[AUXILIARY THREAD] Started!\n");
+    STREAM_LOG("[AUXILIARY THREAD] Started!\n");
     fflush(stdout);
     
     // Auxiliary Thread: CPU 작업 (stream out/in의 CPU 부분 처리)
     while (true) {
-        printf("[AUXILIARY THREAD] Loop iteration - calling streamOutCopyToChunkGrid\n");
+        STREAM_LOG("[AUXILIARY THREAD] Loop iteration - calling streamOutCopyToChunkGrid\n");
         fflush(stdout);
         
         // Stream Out: GPU에서 찾은 블록들을 CPU chunk grid에 저장
         chunkStreamingManager->streamOutCopyToChunkGrid(true);
         
-        printf("[AUXILIARY THREAD] After streamOutCopyToChunkGrid, calling streamInCopyToGPUBuffer\n");
+        STREAM_LOG("[AUXILIARY THREAD] After streamOutCopyToChunkGrid, calling streamInCopyToGPUBuffer\n");
         fflush(stdout);
         
         // Stream In: CPU chunk grid에서 GPU로 복사할 블록 찾기
@@ -92,7 +161,7 @@ DWORD WINAPI AuxiliaryStreamingFunc(LPVOID lParam) {
         
         // Thread 종료 체크 (static member variable)
         if (chunkStreamingManager->s_terminateThread) {
-            printf("[AUXILIARY THREAD] Terminating...\n");
+            STREAM_LOG("[AUXILIARY THREAD] Terminating...\n");
             fflush(stdout);
             return 0;
         }
@@ -220,13 +289,13 @@ void VoxelStreamingManager::startAuxiliaryThread() {
 void VoxelStreamingManager::startMultiThreading() {
     if (!s_terminateThread) {
         // Already running
-        printf("[STREAMING] Thread already running\n");
+        STREAM_LOG("[STREAMING] Thread already running\n");
         return;
     }
     
     s_terminateThread = false;
     
-    printf("[STREAMING] Creating thread... (s_terminateThread = %s)\n", s_terminateThread ? "true" : "false");
+    STREAM_LOG("[STREAMING] Creating thread... (s_terminateThread = %s)\n", s_terminateThread ? "true" : "false");
     fflush(stdout);
     
     hStreamingThread = CreateThread(NULL, 0, (LPTHREAD_START_ROUTINE)AuxiliaryStreamingFunc, (LPVOID)this, 0, &dwStreamingThreadID);
@@ -234,12 +303,12 @@ void VoxelStreamingManager::startMultiThreading() {
     if (hStreamingThread == NULL) {
         printf("[ERROR] Streaming thread could not be created (error: %lu)\n", GetLastError());
     } else {
-        printf("[STREAMING] Multi-threading started (Thread ID: %lu, Handle: %p)\n", dwStreamingThreadID, hStreamingThread);
+        STREAM_LOG("[STREAMING] Multi-threading started (Thread ID: %lu, Handle: %p)\n", dwStreamingThreadID, hStreamingThread);
         fflush(stdout);
         
         // Give the thread a moment to start (optional, for debugging)
         Sleep(10);  // 10ms delay to let thread start
-        printf("[STREAMING] After thread creation delay\n");
+        STREAM_LOG("[STREAMING] After thread creation delay\n");
         fflush(stdout);
     }
 }
@@ -267,7 +336,7 @@ void VoxelStreamingManager::stopMultiThreading() {
     
     deleteCriticalSection();
     
-    printf("[STREAMING] Multi-threading stopped\n");
+    STREAM_LOG("[STREAMING] Multi-threading stopped\n");
     fflush(stdout);
 }
 
@@ -302,7 +371,7 @@ void VoxelStreamingManager::deleteCriticalSection() {
   
 void VoxelStreamingManager::streamOutFindBlocksOnGPU(const vec3f& sphereCenter, float radius, bool useParts, bool multiThreaded) { // Main Thread 1 : Find Block for Stream Out
 
-    printf("[STREAM OUT FIND] Main thread 1 : Waiting\n");
+    STREAM_LOG("[STREAM OUT FIND] Main thread 1 : Waiting\n");
     fflush(stdout);
 
     if (multiThreaded) {
@@ -310,20 +379,33 @@ void VoxelStreamingManager::streamOutFindBlocksOnGPU(const vec3f& sphereCenter, 
         WaitForSingleObject(hMutexOut, INFINITE);
     }
 
-    printf("[STREAM OUT FIND] Main thread 1 : Start\n");
+    STREAM_LOG("[STREAM OUT FIND] Main thread 1 : Start\n");
     fflush(stdout);
 
+    // Time measurement for entire function
+    CPUTimer totalTimer;
+    totalTimer.start();
 
     // Task 1 : Reset Hash Data Mutex
-
+    CPUTimer resetTimer;
+    resetTimer.start();
     resetHasMutexCUDA(sceneHashRef_->getHashData(), sceneHashRef_->getParams());
+    resetTimer.stop();
+    logTimingToFile(m_outputDirectory, m_frameNumber, "MainThread1", "streamOutFindBlocksOnGPU", resetTimer.getElapsedMs(), "resetHasMutexCUDA");
+    
+    CPUTimer clearTimer;
+    clearTimer.start();
     clearSDFBlockCounter();
+    clearTimer.stop();
+    logTimingToFile(m_outputDirectory, m_frameNumber, "MainThread1", "streamOutFindBlocksOnGPU", clearTimer.getElapsedMs(), "clearSDFBlockCounter");
 
     // Task 2 : Find all SDFBlocks that have to be transfered
     // OPTIMIZED APPROACH: Scan compactified hash (active blocks only), then regenerate it!
     // This is MORE efficient than scanning entire hash table.
     
     // Get number of active blocks from compactified counter
+    CPUTimer memcpyTimer;
+    memcpyTimer.start();
     int numActiveBlocks = 0;
     if (sceneHashRef_->getHashData().d_hashCompactifiedCounter) {
         cudaMemcpy(&numActiveBlocks, 
@@ -331,12 +413,16 @@ void VoxelStreamingManager::streamOutFindBlocksOnGPU(const vec3f& sphereCenter, 
                    sizeof(int), 
                    cudaMemcpyDeviceToHost);
     }
+    memcpyTimer.stop();
+    logTimingToFile(m_outputDirectory, m_frameNumber, "MainThread1", "streamOutFindBlocksOnGPU", memcpyTimer.getElapsedMs(), "cudaMemcpy_numActiveBlocks");
     
     if (numActiveBlocks > 0) {
         // Convert vec3f to float3 (sphereCenter: typically 100m ahead of camera)
         float3 sphereCenterFloat3 = make_float3(sphereCenter.x, sphereCenter.y, sphereCenter.z);
         
         // Launch OPTIMIZED kernel (scans only active blocks, not entire hash!)
+        CPUTimer findBlocksTimer;
+        findBlocksTimer.start();
         streamOutFindBlocksCUDA_OPTIMIZED(
             sceneHashRef_->getHashData(),
             sceneHashRef_->getParams(),
@@ -346,18 +432,25 @@ void VoxelStreamingManager::streamOutFindBlocksOnGPU(const vec3f& sphereCenter, 
             d_SDFBlockCounter,
             d_SDFBlockInfoOutput
         );
-        
-        // Check for errors
+        // Synchronize to measure actual kernel execution time
         cudaError_t err = cudaDeviceSynchronize();
+        findBlocksTimer.stop();
+        logTimingToFile(m_outputDirectory, m_frameNumber, "MainThread1", "streamOutFindBlocksOnGPU", findBlocksTimer.getElapsedMs(), "streamOutFindBlocksCUDA_OPTIMIZED");
+        
         if (err != cudaSuccess) {
             printf("[ERROR] streamOutFindBlocksCUDA_OPTIMIZED failed: %s\n", 
                    cudaGetErrorString(err));
         }
         
         // Get number of blocks found for streaming out
+        CPUTimer getCounterTimer;
+        getCounterTimer.start();
         unsigned int nSDFBlockDescs = getSDFBlockCounter();
+        getCounterTimer.stop();
+        logTimingToFile(m_outputDirectory, m_frameNumber, "MainThread1", "streamOutFindBlocksOnGPU", getCounterTimer.getElapsedMs(), "getSDFBlockCounter");
+        
         if (nSDFBlockDescs > 0) {
-            printf("[STREAM OUT] Found %u blocks to stream out (scanned %d active blocks, not %u total slots)\n", 
+            STREAM_LOG("[STREAM OUT] Found %u blocks to stream out (scanned %d active blocks, not %u total slots)\n", 
                    nSDFBlockDescs, numActiveBlocks, sceneHashRef_->getParams().totalHashSize);
             
             // Save block world positions to .xyz file (Main thread 1)
@@ -368,10 +461,14 @@ void VoxelStreamingManager::streamOutFindBlocksOnGPU(const vec3f& sphereCenter, 
             }
             
             // Copy block info from GPU to CPU
+            CPUTimer copyBlockInfoTimer;
+            copyBlockInfoTimer.start();
             std::vector<SDFBlockInfo> h_blockInfos(nSDFBlockDescs);
             cudaMemcpy(h_blockInfos.data(), d_SDFBlockInfoOutput, 
                       sizeof(SDFBlockInfo) * nSDFBlockDescs, 
                       cudaMemcpyDeviceToHost);
+            copyBlockInfoTimer.stop();
+            logTimingToFile(m_outputDirectory, m_frameNumber, "MainThread1", "streamOutFindBlocksOnGPU", copyBlockInfoTimer.getElapsedMs(), "cudaMemcpy_blockInfos");
             
             std::stringstream filename;
             if (!m_outputDirectory.empty()) {
@@ -381,6 +478,8 @@ void VoxelStreamingManager::streamOutFindBlocksOnGPU(const vec3f& sphereCenter, 
             }
             std::ofstream xyzFile(filename.str());
             
+            CPUTimer saveXyzTimer;
+            saveXyzTimer.start();
             for (unsigned int i = 0; i < nSDFBlockDescs; i++) {
                 vec3i pos = h_blockInfos[i].pos;
                 vec3f blockWorldPos = vec3f(
@@ -390,26 +489,37 @@ void VoxelStreamingManager::streamOutFindBlocksOnGPU(const vec3f& sphereCenter, 
                 );
                 xyzFile << blockWorldPos.x << " " << blockWorldPos.y << " " << blockWorldPos.z << "\n";
             }
-            
             xyzFile.close();
-            printf("[STREAM OUT FIND] Saved %u block positions to %s\n", nSDFBlockDescs, filename.str().c_str());
+            saveXyzTimer.stop();
+            logTimingToFile(m_outputDirectory, m_frameNumber, "MainThread1", "streamOutFindBlocksOnGPU", saveXyzTimer.getElapsedMs(), "save_block_positions_xyz");
+            STREAM_LOG("[STREAM OUT FIND] Saved %u block positions to %s\n", nSDFBlockDescs, filename.str().c_str());
         }
     } else {
-        printf("[STREAM OUT] No active blocks to scan\n");
+        STREAM_LOG("[STREAM OUT] No active blocks to scan\n");
     }
 
     // Task 3 :  Copy SDFBlocks to output buffer
+    CPUTimer getCounter2Timer;
+    getCounter2Timer.start();
     unsigned int nSDFBlockDescs = getSDFBlockCounter();
+    getCounter2Timer.stop();
+    logTimingToFile(m_outputDirectory, m_frameNumber, "MainThread1", "streamOutFindBlocksOnGPU", getCounter2Timer.getElapsedMs(), "getSDFBlockCounter_2");
     
     if (nSDFBlockDescs > 0) {
         // Get heap counter before stream out for logging
+        CPUTimer heapCounterTimer;
+        heapCounterTimer.start();
         unsigned int heapCounterBefore = 0;
         cudaMemcpy(&heapCounterBefore, sceneHashRef_->getHashData().d_heapCounter,
                    sizeof(unsigned int), cudaMemcpyDeviceToHost);
         unsigned int initialHeapCounter = sceneHashRef_->getParams().SDFBlockNum - 1;
         unsigned int totalAllocatedBefore = initialHeapCounter - heapCounterBefore;
+        heapCounterTimer.stop();
+        logTimingToFile(m_outputDirectory, m_frameNumber, "MainThread1", "streamOutFindBlocksOnGPU", heapCounterTimer.getElapsedMs(), "cudaMemcpy_heapCounterBefore");
         
         // Pass 2: Copy voxel data from GPU to output buffer and delete from hash
+        CPUTimer copyBlocksTimer;
+        copyBlocksTimer.start();
         streamOutCopyBlocksCUDA(
             sceneHashRef_->getHashData(),
             sceneHashRef_->getParams(),
@@ -420,12 +530,17 @@ void VoxelStreamingManager::streamOutFindBlocksOnGPU(const vec3f& sphereCenter, 
         
         // Check for errors
         cudaError_t err = cudaDeviceSynchronize();
+        copyBlocksTimer.stop();
+        logTimingToFile(m_outputDirectory, m_frameNumber, "MainThread1", "streamOutFindBlocksOnGPU", copyBlocksTimer.getElapsedMs(), "streamOutCopyBlocksCUDA");
+        
         if (err != cudaSuccess) {
             printf("[ERROR] streamOutCopyBlocksCUDA failed: %s\n", 
                    cudaGetErrorString(err));
         }
         
         // Get heap counter after stream out for logging
+        CPUTimer heapCounterAfterTimer;
+        heapCounterAfterTimer.start();
         unsigned int heapCounterAfter = 0;
         cudaMemcpy(&heapCounterAfter, sceneHashRef_->getHashData().d_heapCounter,
                    sizeof(unsigned int), cudaMemcpyDeviceToHost);
@@ -435,6 +550,8 @@ void VoxelStreamingManager::streamOutFindBlocksOnGPU(const vec3f& sphereCenter, 
         // which shouldn't happen in normal operation. Clamp to 0.
         int totalAllocatedAfterSigned = static_cast<int>(initialHeapCounter) - static_cast<int>(heapCounterAfter);
         unsigned int totalAllocatedAfter = (totalAllocatedAfterSigned > 0) ? static_cast<unsigned int>(totalAllocatedAfterSigned) : 0;
+        heapCounterAfterTimer.stop();
+        logTimingToFile(m_outputDirectory, m_frameNumber, "MainThread1", "streamOutFindBlocksOnGPU", heapCounterAfterTimer.getElapsedMs(), "cudaMemcpy_heapCounterAfter");
         
         if (heapCounterAfter > initialHeapCounter) {
             std::cerr << "[WARNING] STREAM_OUT: HeapCounter (" << heapCounterAfter 
@@ -443,6 +560,8 @@ void VoxelStreamingManager::streamOutFindBlocksOnGPU(const vec3f& sphereCenter, 
         }
         
         // Log stream out to file
+        CPUTimer heapLogTimer;
+        heapLogTimer.start();
         if (!m_outputDirectory.empty()) {
             std::filesystem::path logPath = std::filesystem::path(m_outputDirectory) / "heap_block_log.txt";
             std::ofstream logFile(logPath, std::ios::app);
@@ -454,8 +573,12 @@ void VoxelStreamingManager::streamOutFindBlocksOnGPU(const vec3f& sphereCenter, 
                 logFile.close();
             }
         }
+        heapLogTimer.stop();
+        logTimingToFile(m_outputDirectory, m_frameNumber, "MainThread1", "streamOutFindBlocksOnGPU", heapLogTimer.getElapsedMs(), "write_heap_block_log");
         
         // Copy block info and data from GPU to CPU
+        CPUTimer copyToHostTimer;
+        copyToHostTimer.start();
         cudaMemcpy(h_SDFBlockInfoOutput, 
                    d_SDFBlockInfoOutput, 
                    sizeof(SDFBlockInfo) * nSDFBlockDescs, 
@@ -465,6 +588,8 @@ void VoxelStreamingManager::streamOutFindBlocksOnGPU(const vec3f& sphereCenter, 
                    d_SDFBlockOutput, 
                    sizeof(SDFBlock) * nSDFBlockDescs, 
                    cudaMemcpyDeviceToHost);
+        copyToHostTimer.stop();
+        logTimingToFile(m_outputDirectory, m_frameNumber, "MainThread1", "streamOutFindBlocksOnGPU", copyToHostTimer.getElapsedMs(), "cudaMemcpy_blocksToHost");
         
         // Check for copy errors
         err = cudaGetLastError();
@@ -472,7 +597,7 @@ void VoxelStreamingManager::streamOutFindBlocksOnGPU(const vec3f& sphereCenter, 
             printf("[ERROR] GPU→CPU copy failed: %s\n", 
                    cudaGetErrorString(err));
         } else {
-            printf("[STREAM OUT] Copied %u blocks to CPU (%.2f MB)\n", 
+            STREAM_LOG("[STREAM OUT] Copied %u blocks to CPU (%.2f MB)\n", 
                    nSDFBlockDescs,
                    (sizeof(SDFBlockInfo) * nSDFBlockDescs + sizeof(SDFBlock) * nSDFBlockDescs) / (1024.0f * 1024.0f));
         }
@@ -491,7 +616,10 @@ void VoxelStreamingManager::streamOutFindBlocksOnGPU(const vec3f& sphereCenter, 
         nStreamdOutBlocks_ = 0;
     }
 
-    printf("[STREAM OUT FIND] Main thread 1 : End\n");
+    totalTimer.stop();
+    logTimingToFile(m_outputDirectory, m_frameNumber, "MainThread1", "streamOutFindBlocksOnGPU", totalTimer.getElapsedMs(), "TOTAL");
+
+    STREAM_LOG("[STREAM OUT FIND] Main thread 1 : End\n");
     fflush(stdout);
 
     if (multiThreaded) {
@@ -504,7 +632,7 @@ void VoxelStreamingManager::streamOutFindBlocksOnGPU(const vec3f& sphereCenter, 
 
 void VoxelStreamingManager::streamOutCopyToChunkGrid(bool multiThreaded) {        // Auxiliary: CPU
 
-    printf("[STREAM OUT COPY] Auxiliary thread 1 : Waiting\n");
+    STREAM_LOG("[STREAM OUT COPY] Auxiliary thread 1 : Waiting\n");
     fflush(stdout);
 
     if (multiThreaded) {
@@ -512,12 +640,22 @@ void VoxelStreamingManager::streamOutCopyToChunkGrid(bool multiThreaded) {      
         WaitForSingleObject(hMutexOut, INFINITE);
     }
 
-    printf("[STREAM OUT COPY] Auxiliary thread 1 : Start\n");
+    STREAM_LOG("[STREAM OUT COPY] Auxiliary thread 1 : Start\n");
     fflush(stdout);
 
-    updateChunkGrid((int*)h_SDFBlockInfoOutput, (int*)h_SDFBlockOutput, nStreamdOutBlocks_);
+    CPUTimer totalTimer;
+    totalTimer.start();
 
-    printf("[STREAM OUT COPY] Auxiliary thread 1 : End\n");
+    CPUTimer updateChunkTimer;
+    updateChunkTimer.start();
+    updateChunkGrid((int*)h_SDFBlockInfoOutput, (int*)h_SDFBlockOutput, nStreamdOutBlocks_);
+    updateChunkTimer.stop();
+    logTimingToFile(m_outputDirectory, m_frameNumber, "AuxiliaryThread1", "streamOutCopyToChunkGrid", updateChunkTimer.getElapsedMs(), "updateChunkGrid");
+
+    totalTimer.stop();
+    logTimingToFile(m_outputDirectory, m_frameNumber, "AuxiliaryThread1", "streamOutCopyToChunkGrid", totalTimer.getElapsedMs(), "TOTAL");
+
+    STREAM_LOG("[STREAM OUT COPY] Auxiliary thread 1 : End\n");
     fflush(stdout);
 
     if (multiThreaded) {
@@ -531,7 +669,7 @@ void VoxelStreamingManager::streamInCopyToGPUBuffer(const vec3f& sphereCenter, f
 
     // Searching active voxel in Chunk grid --> 
 
-    printf("[STREAM IN COPY] Auxiliary thread 2 : Waiting\n");
+    STREAM_LOG("[STREAM IN COPY] Auxiliary thread 2 : Waiting\n");
     fflush(stdout);
 
     if (multiThreaded) {
@@ -542,17 +680,27 @@ void VoxelStreamingManager::streamInCopyToGPUBuffer(const vec3f& sphereCenter, f
         }
     }
 
-    printf("[STREAM IN COPY] Auxiliary thread 2 : Start\n");
+    STREAM_LOG("[STREAM IN COPY] Auxiliary thread 2 : Start\n");
     fflush(stdout);
 
+    CPUTimer totalTimer;
+    totalTimer.start();
+
+    CPUTimer findChunkTimer;
+    findChunkTimer.start();
     unsigned int nSDFBlockDescs = streamInFindChunk(sphereCenter, radius, useParts);
+    findChunkTimer.stop();
+    logTimingToFile(m_outputDirectory, m_frameNumber, "AuxiliaryThread2", "streamInCopyToGPUBuffer", findChunkTimer.getElapsedMs(), "streamInFindChunk");
 
     nStreamdInBlocks_ = nSDFBlockDescs;
 
-    printf("[STREAM IN COPY] Moving Chunk block num : %d\n", nStreamdInBlocks_);
+    STREAM_LOG("[STREAM IN COPY] Moving Chunk block num : %d\n", nStreamdInBlocks_);
     fflush(stdout);
 
-    printf("[STREAM IN COPY] Auxiliary thread 2 : End\n");
+    totalTimer.stop();
+    logTimingToFile(m_outputDirectory, m_frameNumber, "AuxiliaryThread2", "streamInCopyToGPUBuffer", totalTimer.getElapsedMs(), "TOTAL");
+
+    STREAM_LOG("[STREAM IN COPY] Auxiliary thread 2 : End\n");
     fflush(stdout);
 
 
@@ -565,7 +713,7 @@ void VoxelStreamingManager::streamInCopyToGPUBuffer(const vec3f& sphereCenter, f
 
 void VoxelStreamingManager::streamInInsertToHashTable(bool multiThreaded) {       // Main: Hash table에 삽입
 
-    printf("[STREAM IN INSERT] Main thread 2 : Waiting\n");
+    STREAM_LOG("[STREAM IN INSERT] Main thread 2 : Waiting\n");
     fflush(stdout);
 
     if (multiThreaded) {
@@ -573,10 +721,113 @@ void VoxelStreamingManager::streamInInsertToHashTable(bool multiThreaded) {     
         WaitForSingleObject(hMutexIn, INFINITE);
     }
 
-    printf("[STREAM IN INSERT] Main thread 2 : Start\n");
+    STREAM_LOG("[STREAM IN INSERT] Main thread 2 : Start\n");
     fflush(stdout);
 
+    CPUTimer totalTimer;
+    totalTimer.start();
+
     bool debug_flag = false;
+
+
+    STREAM_LOG("---------------------------\n\n");
+    STREAM_LOG("Stream In Block Num : %u\n", nStreamdInBlocks_);
+    STREAM_LOG("---------------------------\n\n");
+
+    // Copy block info from GPU to CPU and save to txt file
+    CPUTimer copyBlockInfoTimer;
+    if (nStreamdInBlocks_ > 0 && d_SDFBlockInfoInput != nullptr) {
+        copyBlockInfoTimer.start();
+        std::vector<SDFBlockInfo> h_blockInfos(nStreamdInBlocks_);
+        cudaError_t err = cudaMemcpy(h_blockInfos.data(), 
+                                     d_SDFBlockInfoInput, 
+                                     sizeof(SDFBlockInfo) * nStreamdInBlocks_, 
+                                     cudaMemcpyDeviceToHost);
+        
+        copyBlockInfoTimer.stop();
+        logTimingToFile(m_outputDirectory, m_frameNumber, "MainThread2", "streamInInsertToHashTable", copyBlockInfoTimer.getElapsedMs(), "cudaMemcpy_blockInfosToHost");
+        
+        if (err == cudaSuccess) {
+            CPUTimer saveBlockInfoTimer;
+            saveBlockInfoTimer.start();
+            // Create output directory if it doesn't exist
+            std::string debugDir = m_outputDirectory + "/streaming_debugging";
+            if (!m_outputDirectory.empty()) {
+                std::filesystem::create_directories(debugDir);
+            }
+            
+            // Create filename for block info txt file
+            std::stringstream filename;
+            if (!m_outputDirectory.empty()) {
+                filename << debugDir << "/stream_in_block_info_frame_" << m_frameNumber << ".txt";
+            } else {
+                filename << "stream_in_block_info_frame_" << m_frameNumber << ".txt";
+            }
+            
+            std::ofstream outFile(filename.str());
+            if (outFile.is_open()) {
+                outFile << "========================================\n";
+                outFile << "Stream In Block Info Verification\n";
+                outFile << "Frame: " << m_frameNumber << "\n";
+                outFile << "Total blocks: " << nStreamdInBlocks_ << "\n";
+                outFile << "========================================\n\n";
+                
+                // Write all block information
+                outFile << "All Blocks:\n";
+                outFile << "Index\tBlock Coord (x,y,z)\tPtr\tWorld Position (x,y,z)\n";
+                outFile << "--------------------------------------------------------\n";
+                
+                for (size_t i = 0; i < nStreamdInBlocks_; i++) {
+                    const SDFBlockInfo& info = h_blockInfos[i];
+                    vec3f worldPos = vec3f(
+                        info.pos.x * SDF_BLOCK_SIZE * params_.voxelSize,
+                        info.pos.y * SDF_BLOCK_SIZE * params_.voxelSize,
+                        info.pos.z * SDF_BLOCK_SIZE * params_.voxelSize
+                    );
+                    outFile << i << "\t"
+                           << "(" << info.pos.x << "," << info.pos.y << "," << info.pos.z << ")\t"
+                           << info.ptr << "\t"
+                           << "(" << std::fixed << std::setprecision(2) 
+                           << worldPos.x << "," << worldPos.y << "," << worldPos.z << ")\n";
+                }
+                
+                // Calculate and write coordinate range
+                int3 minCoord = make_int3(INT_MAX, INT_MAX, INT_MAX);
+                int3 maxCoord = make_int3(INT_MIN, INT_MIN, INT_MIN);
+                for (size_t i = 0; i < nStreamdInBlocks_; i++) {
+                    const SDFBlockInfo& info = h_blockInfos[i];
+                    minCoord.x = std::min(minCoord.x, info.pos.x);
+                    minCoord.y = std::min(minCoord.y, info.pos.y);
+                    minCoord.z = std::min(minCoord.z, info.pos.z);
+                    maxCoord.x = std::max(maxCoord.x, info.pos.x);
+                    maxCoord.y = std::max(maxCoord.y, info.pos.y);
+                    maxCoord.z = std::max(maxCoord.z, info.pos.z);
+                }
+                
+                outFile << "\n========================================\n";
+                outFile << "Block Coordinate Range:\n";
+                outFile << "X: [" << minCoord.x << ", " << maxCoord.x << "]\n";
+                outFile << "Y: [" << minCoord.y << ", " << maxCoord.y << "]\n";
+                outFile << "Z: [" << minCoord.z << ", " << maxCoord.z << "]\n";
+                outFile << "========================================\n";
+                
+                outFile.close();
+                saveBlockInfoTimer.stop();
+                logTimingToFile(m_outputDirectory, m_frameNumber, "MainThread2", "streamInInsertToHashTable", saveBlockInfoTimer.getElapsedMs(), "save_block_info_to_file");
+                STREAM_LOG("[STREAM IN] Saved block info to %s (%u blocks)\n", 
+                       filename.str().c_str(), nStreamdInBlocks_);
+            } else {
+                printf("[ERROR] Failed to open file for writing: %s\n", filename.str().c_str());
+            }
+            
+        } else {
+            printf("[ERROR] Failed to copy block info from GPU: %s\n", cudaGetErrorString(err));
+        }
+    } else {
+        printf("[WARNING] No blocks to verify or d_SDFBlockInfoInput is null\n");
+    }
+    
+    STREAM_LOG("---------------------------\n\n");
 
 
     if (nStreamdInBlocks_ != 0 && debug_flag) {
@@ -585,11 +836,15 @@ void VoxelStreamingManager::streamInInsertToHashTable(bool multiThreaded) {     
         //-------------------------------------------------------
         
         // Get current heap counter (free block count)
+        CPUTimer heapCounterTimer;
+        heapCounterTimer.start();
         unsigned int heapCountPrev = 0;
         CUDAHashRef& hashData = sceneHashRef_->getHashData();
         const Params& params = sceneHashRef_->getParams();
         
         cudaError_t err = cudaMemcpy(&heapCountPrev, hashData.d_heapCounter, sizeof(unsigned int), cudaMemcpyDeviceToHost);
+        heapCounterTimer.stop();
+        logTimingToFile(m_outputDirectory, m_frameNumber, "MainThread2", "streamInInsertToHashTable", heapCounterTimer.getElapsedMs(), "cudaMemcpy_heapCountPrev");
         if (err != cudaSuccess) {
             printf("[ERROR] Failed to read heap counter: %s\n", cudaGetErrorString(err));
             if (multiThreaded) {
@@ -599,7 +854,7 @@ void VoxelStreamingManager::streamInInsertToHashTable(bool multiThreaded) {     
             return;
         }
         
-        printf("[STREAM IN INSERT] heapCountPrev=%u, nStreamdInBlocks_=%u, SDFBlockNum=%d\n", 
+        STREAM_LOG("[STREAM IN INSERT] heapCountPrev=%u, nStreamdInBlocks_=%u, SDFBlockNum=%d\n", 
                heapCountPrev, nStreamdInBlocks_, params.SDFBlockNum);
         fflush(stdout);
         
@@ -624,7 +879,7 @@ void VoxelStreamingManager::streamInInsertToHashTable(bool multiThreaded) {     
             return;
         }
         
-        printf("[STREAM IN INSERT] Calling streamInHashAllocCUDA...\n");
+        STREAM_LOG("[STREAM IN INSERT] Calling streamInHashAllocCUDA...\n");
         fflush(stdout);
         
         // Allocate debug info array for logging
@@ -638,6 +893,8 @@ void VoxelStreamingManager::streamInInsertToHashTable(bool multiThreaded) {     
         }
         
         // Allocate blocks in hash table
+        CPUTimer hashAllocTimer;
+        hashAllocTimer.start();
         streamInHashAllocCUDA(
             params,
             hashData,
@@ -649,6 +906,10 @@ void VoxelStreamingManager::streamInInsertToHashTable(bool multiThreaded) {     
         );
         
         // Check for errors after Pass 1
+        err = cudaDeviceSynchronize();
+        hashAllocTimer.stop();
+        logTimingToFile(m_outputDirectory, m_frameNumber, "MainThread2", "streamInInsertToHashTable", hashAllocTimer.getElapsedMs(), "streamInHashAllocCUDA");
+        
         err = cudaGetLastError();
         if (err != cudaSuccess) {
             printf("[ERROR] streamInHashAllocCUDA failed: %s\n", cudaGetErrorString(err));
@@ -662,10 +923,14 @@ void VoxelStreamingManager::streamInInsertToHashTable(bool multiThreaded) {     
         }
         
         // Copy debug info from device to host
+        CPUTimer copyDebugInfoTimer;
         unsigned int actuallyInsertedBlocks = 0;  // Count blocks that were actually inserted (not already existing)
         if (d_debugInfo && h_debugInfo) {
+            copyDebugInfoTimer.start();
             cudaMemcpy(h_debugInfo, d_debugInfo, sizeof(StreamInDebugInfo) * nStreamdInBlocks_, 
                       cudaMemcpyDeviceToHost);
+            copyDebugInfoTimer.stop();
+            logTimingToFile(m_outputDirectory, m_frameNumber, "MainThread2", "streamInInsertToHashTable", copyDebugInfoTimer.getElapsedMs(), "cudaMemcpy_debugInfo");
             
             // Count actually inserted blocks (NEW_SLOT or NEW_OPEN, excluding EXISTS and FAIL)
             for (unsigned int i = 0; i < nStreamdInBlocks_; i++) {
@@ -676,6 +941,8 @@ void VoxelStreamingManager::streamInInsertToHashTable(bool multiThreaded) {     
             }
             
             // Write debug info to file
+            CPUTimer writeDebugLogTimer;
+            writeDebugLogTimer.start();
             if (!m_outputDirectory.empty()) {
                 std::filesystem::path logPath = std::filesystem::path(m_outputDirectory) / "stream_in_insert_log.txt";
                 std::ofstream logFile(logPath, std::ios::app);
@@ -711,6 +978,8 @@ void VoxelStreamingManager::streamInInsertToHashTable(bool multiThreaded) {     
                     logFile.close();
                 }
             }
+            writeDebugLogTimer.stop();
+            logTimingToFile(m_outputDirectory, m_frameNumber, "MainThread2", "streamInInsertToHashTable", writeDebugLogTimer.getElapsedMs(), "write_debug_log");
             
             // Free debug info memory
             cudaFree(d_debugInfo);
@@ -720,7 +989,7 @@ void VoxelStreamingManager::streamInInsertToHashTable(bool multiThreaded) {     
             actuallyInsertedBlocks = nStreamdInBlocks_;
         }
         
-        printf("[STREAM IN INSERT] Pass 1 completed, calling streamInHashInitCUDA...\n");
+        STREAM_LOG("[STREAM IN INSERT] Pass 1 completed, calling streamInHashInitCUDA...\n");
         fflush(stdout);
 
         //-------------------------------------------------------
@@ -729,6 +998,8 @@ void VoxelStreamingManager::streamInInsertToHashTable(bool multiThreaded) {     
 
         if (false) {
 
+            CPUTimer hashInitTimer;
+            hashInitTimer.start();
             streamInHashInitCUDA(
                 params,
                 hashData,
@@ -739,6 +1010,10 @@ void VoxelStreamingManager::streamInInsertToHashTable(bool multiThreaded) {     
             );
 
             // Check for errors after Pass 2
+            err = cudaDeviceSynchronize();
+            hashInitTimer.stop();
+            logTimingToFile(m_outputDirectory, m_frameNumber, "MainThread2", "streamInInsertToHashTable", hashInitTimer.getElapsedMs(), "streamInHashInitCUDA");
+            
             err = cudaGetLastError();
             if (err != cudaSuccess) {
                 printf("[ERROR] streamInHashInitCUDA failed: %s\n", cudaGetErrorString(err));
@@ -752,12 +1027,16 @@ void VoxelStreamingManager::streamInInsertToHashTable(bool multiThreaded) {     
             // Update heap counter (decrease only by number of blocks actually inserted, not already existing ones)
             // IMPORTANT: Blocks that already exist (EXISTS_PRIMARY, EXISTS_OPEN) don't use heap, so don't decrement counter
             unsigned int heapCountNew = heapCountPrev - actuallyInsertedBlocks;
-            printf("[STREAM IN INSERT] Updating heap counter: %u -> %u (inserted: %u, total: %u, existing: %u)\n",
+            STREAM_LOG("[STREAM IN INSERT] Updating heap counter: %u -> %u (inserted: %u, total: %u, existing: %u)\n",
                 heapCountPrev, heapCountNew, actuallyInsertedBlocks, nStreamdInBlocks_,
                 nStreamdInBlocks_ - actuallyInsertedBlocks);
             fflush(stdout);
 
+            CPUTimer updateHeapCounterTimer;
+            updateHeapCounterTimer.start();
             err = cudaMemcpy(hashData.d_heapCounter, &heapCountNew, sizeof(unsigned int), cudaMemcpyHostToDevice);
+            updateHeapCounterTimer.stop();
+            logTimingToFile(m_outputDirectory, m_frameNumber, "MainThread2", "streamInInsertToHashTable", updateHeapCounterTimer.getElapsedMs(), "cudaMemcpy_updateHeapCounter");
             if (err != cudaSuccess) {
                 printf("[ERROR] Failed to update heap counter: %s\n", cudaGetErrorString(err));
             }
@@ -768,7 +1047,7 @@ void VoxelStreamingManager::streamInInsertToHashTable(bool multiThreaded) {     
                 printf("[ERROR] streamInInsertToHashTable final sync failed: %s\n", cudaGetErrorString(err));
             }
 
-            printf("[STREAM IN INSERT] Completed successfully\n");
+            STREAM_LOG("[STREAM IN INSERT] Completed successfully\n");
             fflush(stdout);
 
         }
@@ -776,25 +1055,39 @@ void VoxelStreamingManager::streamInInsertToHashTable(bool multiThreaded) {     
     
 #if SAVE_STREAM_IN_ACTIVE_BLOCKS_TO_XYZ
     // After streaming in, compactify and save all active blocks to xyz file
+    CPUTimer compactifyTimer;
     if (nStreamdInBlocks_ > 0) {
         CUDAHashRef& hashData = sceneHashRef_->getHashData();
         const Params& params = sceneHashRef_->getParams();
         
         // Compactify hash entries to get active blocks
+        compactifyTimer.start();
         compactifyHashCUDA(hashData, params);
+        compactifyTimer.stop();
+        logTimingToFile(m_outputDirectory, m_frameNumber, "MainThread2", "streamInInsertToHashTable", compactifyTimer.getElapsedMs(), "compactifyHashCUDA");
         
         // Get active blocks count
+        CPUTimer getActiveBlocksTimer;
+        getActiveBlocksTimer.start();
         int numActiveBlocks = 0;
         cudaMemcpy(&numActiveBlocks, hashData.d_hashCompactifiedCounter,
                    sizeof(int), cudaMemcpyDeviceToHost);
+        getActiveBlocksTimer.stop();
+        logTimingToFile(m_outputDirectory, m_frameNumber, "MainThread2", "streamInInsertToHashTable", getActiveBlocksTimer.getElapsedMs(), "cudaMemcpy_numActiveBlocks");
         
         if (numActiveBlocks > 0 && !m_outputDirectory.empty()) {
+            CPUTimer copyActiveBlocksTimer;
+            copyActiveBlocksTimer.start();
             // Read current active blocks from compactified hash table
             std::vector<HashSlot> currentActiveBlocks(numActiveBlocks);
             cudaMemcpy(currentActiveBlocks.data(), hashData.d_CompactifiedHashTable,
                       sizeof(HashSlot) * numActiveBlocks, cudaMemcpyDeviceToHost);
+            copyActiveBlocksTimer.stop();
+            logTimingToFile(m_outputDirectory, m_frameNumber, "MainThread2", "streamInInsertToHashTable", copyActiveBlocksTimer.getElapsedMs(), "cudaMemcpy_activeBlocks");
             
             // Save all active blocks to xyz file
+            CPUTimer saveActiveBlocksTimer;
+            saveActiveBlocksTimer.start();
             std::filesystem::path debugDir = std::filesystem::path(m_outputDirectory) / "streaming_debugging";
             std::filesystem::create_directories(debugDir);
             
@@ -817,14 +1110,19 @@ void VoxelStreamingManager::streamInInsertToHashTable(bool multiThreaded) {     
                     }
                 }
                 xyzFile.close();
-                printf("[STREAM IN INSERT] Saved %d all active block positions after streaming in to %s\n", 
+                saveActiveBlocksTimer.stop();
+                logTimingToFile(m_outputDirectory, m_frameNumber, "MainThread2", "streamInInsertToHashTable", saveActiveBlocksTimer.getElapsedMs(), "save_active_blocks_to_xyz");
+                STREAM_LOG("[STREAM IN INSERT] Saved %d all active block positions after streaming in to %s\n", 
                        numActiveBlocks, filename.str().c_str());
             }
         }
     }
 #endif // SAVE_STREAM_IN_ACTIVE_BLOCKS_TO_XYZ
 
-    printf("[STREAM IN INSERT] Main thread 2 : End\n");
+    totalTimer.stop();
+    logTimingToFile(m_outputDirectory, m_frameNumber, "MainThread2", "streamInInsertToHashTable", totalTimer.getElapsedMs(), "TOTAL");
+
+    STREAM_LOG("[STREAM IN INSERT] Main thread 2 : End\n");
     fflush(stdout);
 
     if (multiThreaded) {
@@ -840,21 +1138,31 @@ void VoxelStreamingManager::updateChunkGrid(const int* blockInfos, const int* bl
 
     std::cout << "------------------------------\n";
 
-    // Create streaming_debugging directory if it doesn't exist
-    std::string debugDir = m_outputDirectory + "/streaming_debugging";
-    if (!m_outputDirectory.empty()) {
-        std::filesystem::create_directories(debugDir);
-    }
+    CPUTimer fileIOTimer;
+    fileIOTimer.start();
+    //// Create streaming_debugging directory if it doesn't exist
+    //std::string debugDir = m_outputDirectory + "/streaming_debugging";
+    //if (!m_outputDirectory.empty()) {
+    //    std::filesystem::create_directories(debugDir);
+    //}
 
-    // Save world positions to .xyz file (Auxiliary thread 1)
-    std::stringstream filename;
-    if (!m_outputDirectory.empty()) {
-        filename << debugDir << "/stream_out_world_positions_frame_" << m_frameNumber << ".xyz";
-    } else {
-        filename << "stream_out_world_positions_frame_" << m_frameNumber << ".xyz";
-    }
-    std::ofstream xyzFile(filename.str());
+    //// Save world positions to .xyz file (Auxiliary thread 1)
+    //std::stringstream filename;
+    //if (!m_outputDirectory.empty()) {
+    //    filename << debugDir << "/stream_out_world_positions_frame_" << m_frameNumber << ".xyz";
+    //} else {
+    //    filename << "stream_out_world_positions_frame_" << m_frameNumber << ".xyz";
+    //}
+    //std::ofstream xyzFile(filename.str());
+    //fileIOTimer.stop();
+    //logTimingToFile(m_outputDirectory, m_frameNumber, "AuxiliaryThread1", "updateChunkGrid", fileIOTimer.getElapsedMs(), "file_open_setup");
 
+    CPUTimer chunkUpdateTimer;
+    
+    // Measure chunk grid update time
+    // Note: File writes are buffered, so they don't take much time in the loop
+    // The actual I/O time happens during file_close (flush)
+    chunkUpdateTimer.start();
     for (unsigned int i = 0; i < nSDFBlocks; i++) {
         // Get block position (SDF block coordinates)
         vec3i pos = desc[i].pos;
@@ -869,9 +1177,10 @@ void VoxelStreamingManager::updateChunkGrid(const int* blockInfos, const int* bl
 
         //std::cout << i << " world : " << posWorld.x << " " << posWorld.y << " " << posWorld.z << "\n";
         
-        // Write to .xyz file
-        xyzFile << posWorld.x << " " << posWorld.y << " " << posWorld.z << "\n";
+        // Write to .xyz file (buffered, actual I/O happens at file_close)
+        //xyzFile << posWorld.x << " " << posWorld.y << " " << posWorld.z << "\n";
         
+        // Actual chunk grid update (core work)
         // Convert world position to chunk coordinates
         vec3i chunk = worldToChunks(posWorld);
 
@@ -881,7 +1190,6 @@ void VoxelStreamingManager::updateChunkGrid(const int* blockInfos, const int* bl
         }
 
         // std::cout << i << " chunk : " << chunk.x << " " << chunk.y << " " << chunk.z << "\n";
-
 
         unsigned int index = linearizeChunkPos(chunk);
 
@@ -894,11 +1202,19 @@ void VoxelStreamingManager::updateChunkGrid(const int* blockInfos, const int* bl
         m_grid[index]->addSDFBlock(desc[i], block[i]);
         m_bitMask.setBit(index);
     }
+    chunkUpdateTimer.stop();
+    
+    //// This measures chunk grid update time (file writes are buffered so they add minimal overhead)
+    //logTimingToFile(m_outputDirectory, m_frameNumber, "AuxiliaryThread1", "updateChunkGrid", chunkUpdateTimer.getElapsedMs(), "chunk_grid_update_only");
 
-    xyzFile.close();
-    printf("[STREAM OUT COPY] Saved %u world positions to %s\n", nSDFBlocks, filename.str().c_str());
+    //CPUTimer fileCloseTimer;
+    //fileCloseTimer.start();
+    //xyzFile.close();
+    //fileCloseTimer.stop();
+    //logTimingToFile(m_outputDirectory, m_frameNumber, "AuxiliaryThread1", "updateChunkGrid", fileCloseTimer.getElapsedMs(), "file_close");
+    //printf("[STREAM OUT COPY] Saved %u world positions to %s\n", nSDFBlocks, filename.str().c_str());
 
-    std::cout << "------------------------------\n";
+    //std::cout << "------------------------------\n";
 }
 
 // Helper function: Convert world position to chunk coordinates
@@ -992,8 +1308,13 @@ bool VoxelStreamingManager::isChunkInSphere(const vec3i& chunk, const vec3f& cen
 
 unsigned int VoxelStreamingManager::streamInFindChunk(const vec3f& sphereCenter, float radius, bool useParts) {
 
-    useParts = false;
+    // useParts: if true, process only first chunk and return immediately (like expert code)
+    // This significantly reduces main_loop time from ~180ms to ~5-10ms
 
+    // useParts = false;
+
+    CPUTimer setupTimer;
+    setupTimer.start();
     // Convert sphere center position to chunk coordinates
     vec3i camChunk = worldToChunks(sphereCenter);
     
@@ -1013,6 +1334,8 @@ unsigned int VoxelStreamingManager::streamInFindChunk(const vec3f& sphereCenter,
     );
     
     unsigned int nSDFBlocks = 0;
+    setupTimer.stop();
+    logTimingToFile(m_outputDirectory, m_frameNumber, "AuxiliaryThread2", "streamInFindChunk", setupTimer.getElapsedMs(), "setup_calculation");
 
 
     std::cout << "------------ Find chunk grid ------------\n";
@@ -1032,6 +1355,8 @@ unsigned int VoxelStreamingManager::streamInFindChunk(const vec3f& sphereCenter,
 
     std::cout << "------------------------------\n";
 
+    CPUTimer fileSetupTimer;
+    fileSetupTimer.start();
     // Create streaming_debugging directory if it doesn't exist
     std::string debugDir = m_outputDirectory + "/streaming_debugging";
     if (!m_outputDirectory.empty()) {
@@ -1055,9 +1380,13 @@ unsigned int VoxelStreamingManager::streamInFindChunk(const vec3f& sphereCenter,
         blockFilename << "stream_in_block_world_positions_frame_" << m_frameNumber << ".xyz";
     }
     std::ofstream blockXyzFile(blockFilename.str());
+    fileSetupTimer.stop();
+    logTimingToFile(m_outputDirectory, m_frameNumber, "AuxiliaryThread2", "streamInFindChunk", fileSetupTimer.getElapsedMs(), "file_setup");
 
     int cnt = 0;
     
+    CPUTimer mainLoopTimer;
+    mainLoopTimer.start();
     // Iterate through chunks in the radius
     for (int x = startChunk.x; x <= endChunk.x; x++) {
         for (int y = startChunk.y; y <= endChunk.y; y++) {
@@ -1068,7 +1397,7 @@ unsigned int VoxelStreamingManager::streamInFindChunk(const vec3f& sphereCenter,
                 // std::cout << chunkPos.x << " " << chunkPos.y << " " << chunkPos.z << "\n";
                 
                 // Write to .xyz file
-                xyzFile << chunkPos.x << " " << chunkPos.y << " " << chunkPos.z << "\n";
+                // xyzFile << chunkPos.x << " " << chunkPos.y << " " << chunkPos.z << "\n";
 
                 cnt++;
 
@@ -1099,12 +1428,13 @@ unsigned int VoxelStreamingManager::streamInFindChunk(const vec3f& sphereCenter,
                                 blockPos.y * SDF_BLOCK_SIZE * params_.voxelSize,
                                 blockPos.z * SDF_BLOCK_SIZE * params_.voxelSize
                             );
-                            if (blockXyzFile.is_open()) {
-                                blockXyzFile << posWorld.x << " " << posWorld.y << " " << posWorld.z << "\n";
-                            }
+                            //if (blockXyzFile.is_open()) {
+                            //    blockXyzFile << posWorld.x << " " << posWorld.y << " " << posWorld.z << "\n";
+                            //}
                         }
 
-                        
+                        CPUTimer cudaCopyTimer;
+                        cudaCopyTimer.start();
                         cudaMemcpy(d_SDFBlockInfoInput + nSDFBlocks,
                                    &(blockDescs[0]),
                                    sizeof(SDFBlockInfo) * nBlock,
@@ -1114,6 +1444,9 @@ unsigned int VoxelStreamingManager::streamInFindChunk(const vec3f& sphereCenter,
                                    &(m_grid[index]->getSDFBlocks()[0]),
                                    sizeof(SDFBlock) * nBlock,
                                    cudaMemcpyHostToDevice);
+                        cudaCopyTimer.stop();
+                        // Log per-chunk copy time (accumulated in main_loop, so this is just for reference)
+                        // Actual total will be in main_loop
                         
                         // Check for copy errors
                         cudaError_t err = cudaGetLastError();
@@ -1128,8 +1461,11 @@ unsigned int VoxelStreamingManager::streamInFindChunk(const vec3f& sphereCenter,
                         
                         nSDFBlocks += nBlock;
                         
-                        // If using parts, only process one chunk per frame
+                        // If using parts, only process one chunk per frame (like expert code)
+                        // This significantly reduces main_loop time from ~180ms to ~5-10ms
                         if (useParts) {
+                            mainLoopTimer.stop();
+                            logTimingToFile(m_outputDirectory, m_frameNumber, "AuxiliaryThread2", "streamInFindChunk", mainLoopTimer.getElapsedMs(), "main_loop");
                             return nSDFBlocks;
                         }
                     }
@@ -1137,13 +1473,21 @@ unsigned int VoxelStreamingManager::streamInFindChunk(const vec3f& sphereCenter,
             }
         }
     }
+    mainLoopTimer.stop();
+    logTimingToFile(m_outputDirectory, m_frameNumber, "AuxiliaryThread2", "streamInFindChunk", mainLoopTimer.getElapsedMs(), "main_loop");
     
+    CPUTimer fileCloseTimer;
+    fileCloseTimer.start();
     xyzFile.close();
     blockXyzFile.close();
-    printf("[STREAM IN COPY] Saved %d chunk positions to %s\n", cnt, filename.str().c_str());
-    printf("[STREAM IN COPY] Saved %u actual copied block world positions to %s\n", nSDFBlocks, blockFilename.str().c_str());
+    fileCloseTimer.stop();
+    logTimingToFile(m_outputDirectory, m_frameNumber, "AuxiliaryThread2", "streamInFindChunk", fileCloseTimer.getElapsedMs(), "file_close");
+    STREAM_LOG("[STREAM IN COPY] Saved %d chunk positions to %s\n", cnt, filename.str().c_str());
+    STREAM_LOG("[STREAM IN COPY] Saved %u actual copied block world positions to %s\n", nSDFBlocks, blockFilename.str().c_str());
     
     // Save sphere surface points to .xyz file
+    CPUTimer sphereFileTimer;
+    sphereFileTimer.start();
     if (!m_outputDirectory.empty()) {
         std::stringstream sphereFilename;
         sphereFilename << debugDir << "/stream_in_sphere_surface_frame_" << m_frameNumber << ".xyz";
@@ -1177,10 +1521,12 @@ unsigned int VoxelStreamingManager::streamInFindChunk(const vec3f& sphereCenter,
             }
             
             sphereFile.close();
-            printf("[STREAM IN COPY] Saved %d sphere surface points to %s\n", 
+            STREAM_LOG("[STREAM IN COPY] Saved %d sphere surface points to %s\n", 
                    spherePointCount, sphereFilename.str().c_str());
         }
     }
+    sphereFileTimer.stop();
+    logTimingToFile(m_outputDirectory, m_frameNumber, "AuxiliaryThread2", "streamInFindChunk", sphereFileTimer.getElapsedMs(), "sphere_file_save");
     
     return nSDFBlocks;
 }

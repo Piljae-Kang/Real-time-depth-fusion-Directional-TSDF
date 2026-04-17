@@ -24,6 +24,7 @@
     <ClCompile Include="src\scanData2.cpp" />
     <ClCompile Include="src\CustomDepthMapGenerator.cpp" />
     <ClCompile Include="src\globalParamasConfig.cpp" />
+    <ClCompile Include="src\IntegrationTimingLog.cpp" />
     <ClCompile Include="src\RayCastRender.cpp" />
     <ClCompile Include="src\scanData.cpp" />
     <ClCompile Include="src\VoxelScene.cpp" />
@@ -41,6 +42,7 @@
     <ClInclude Include="include\CustomDepthMapGenerator.h" />
     <ClInclude Include="include\DepthCameraData.h" />
     <ClInclude Include="include\globalPramasConfig.h" />
+    <ClInclude Include="include\IntegrationTimingLog.h" />
     <ClInclude Include="include\IntegrationKernel.h" />
     <ClInclude Include="include\RayCastRender.h" />
     <ClInclude Include="include\scanData.h" />

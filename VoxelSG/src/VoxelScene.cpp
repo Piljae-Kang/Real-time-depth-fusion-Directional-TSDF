@@ -1,4 +1,5 @@
 #include "../include/VoxelScene.h"
+#include "../include/IntegrationTimingLog.h"
 //#include "../include/DepthCameraData.h"
 #include <iostream>
 #include <fstream>
@@ -10,6 +11,7 @@
 #include <filesystem>
 #include <system_error>
 #include <set>
+#include <map>
 #include <tuple>
 #include <vector>
 
@@ -28,6 +30,13 @@ namespace fs = std::filesystem;
                       << " at " << __FILE__ << ":" << __LINE__ << std::endl; \
         } \
     } while(0)
+
+#define VOXELSG_LOG_VERBOSE(expr) \
+    do { \
+        if (GlobalParamsConfig::get().g_debugVerbose) { \
+            std::cout expr; \
+        } \
+    } while (0)
 
 // Helper function to write heap/block log to file
 static void writeHeapBlockLog(const std::string& outputDir, int frameNumber, 
@@ -224,6 +233,8 @@ void VoxelScene::writeGlobalParametersLog() const {
     out << "g_SDFTruncation: " << gpc.g_SDFTruncation << std::endl;
     out << "g_SDFTruncationScale: " << gpc.g_SDFTruncationScale << std::endl;
     out << "g_SDFMarchingCubeThreshFactor: " << gpc.g_SDFMarchingCubeThreshFactor << std::endl;
+    out << "g_debugVerbose: " << (gpc.g_debugVerbose ? "true" : "false") << std::endl;
+    out << "g_perfLogIntegration: " << (gpc.g_perfLogIntegration ? "true" : "false") << std::endl;
 
     out.close();
 }
@@ -312,7 +323,7 @@ void VoxelScene::integrate(const DepthCameraData& depthCameraData,
         return;
     }
 
-    std::cout << "VoxelScene: Integrating frame " << m_numIntegratedFrames << "..." << std::endl;
+    VOXELSG_LOG_VERBOSE( << "VoxelScene: Integrating frame " << m_numIntegratedFrames << "..." << std::endl );
 
     // 1. Allocate needed SDF blocks
     allocBlocks(depthCameraData, depthCameraParams);
@@ -328,7 +339,7 @@ void VoxelScene::integrate(const DepthCameraData& depthCameraData,
 
     m_numIntegratedFrames++;
 
-    std::cout << "VoxelScene: Integration complete" << std::endl;
+    VOXELSG_LOG_VERBOSE( << "VoxelScene: Integration complete" << std::endl );
 }
 
 /**
@@ -409,13 +420,15 @@ void VoxelScene::integrateFromScanData(const float3* depthmap, const uchar3* col
         initializeOutputDirectory();
     }
 
-    std::cout << "VoxelScene: Starting 3-step depth map integration..." << std::endl;
-    std::cout << "  Depth map size: " << width << "x" << height << std::endl;
-    std::cout << "  Truncation distance: " << truncationDistance << std::endl;
+    const auto& gpc = GlobalParamsConfig::get();
+
+    VOXELSG_LOG_VERBOSE( << "VoxelScene: Starting 3-step depth map integration..." << std::endl );
+    VOXELSG_LOG_VERBOSE( << "  Depth map size: " << width << "x" << height << std::endl );
+    VOXELSG_LOG_VERBOSE( << "  Truncation distance: " << truncationDistance << std::endl );
     
     // Debug: Check if pointers are valid
-    std::cout << "  Debug: depthmap=" << (void*)depthmap << ", colormap=" << (void*)colormap 
-              << ", normalmap=" << (void*)normalmap << std::endl;
+    VOXELSG_LOG_VERBOSE( << "  Debug: depthmap=" << (void*)depthmap << ", colormap=" << (void*)colormap 
+              << ", normalmap=" << (void*)normalmap << std::endl );
     
     if (depthmap == nullptr || colormap == nullptr || normalmap == nullptr) {
         std::cerr << "VoxelScene: Invalid pointers (nullptr)!" << std::endl;
@@ -435,15 +448,15 @@ void VoxelScene::integrateFromScanData(const float3* depthmap, const uchar3* col
         return;
     }
     
-    std::cout << "print matrix : \n";
+    VOXELSG_LOG_VERBOSE( << "print matrix : \n" );
 
     float transformArray[16];
     for (int i = 0; i < 4; i++) {
         for (int j = 0; j < 4; j++) {
             transformArray[i * 4 + j] = cameraTransform.at<float>(i, j);
-            std::cout << cameraTransform.at<float>(i, j) << " ";
+            VOXELSG_LOG_VERBOSE( << cameraTransform.at<float>(i, j) << " " );
         }
-        std::cout << "\n";
+        VOXELSG_LOG_VERBOSE( << "\n" );
     }
     err = cudaMemcpy(d_transform, transformArray, 16 * sizeof(float), cudaMemcpyHostToDevice);
     if (err != cudaSuccess) {
@@ -465,14 +478,14 @@ void VoxelScene::integrateFromScanData(const float3* depthmap, const uchar3* col
         transformArray[11]   // Translation Z
     );
 
-    std::cout << "cam pos : " << cameraPos.x << ", " << cameraPos.y << ", " << cameraPos.z << "\n";
+    VOXELSG_LOG_VERBOSE( << "cam pos : " << cameraPos.x << ", " << cameraPos.y << ", " << cameraPos.z << "\n" );
     
     // Debug: Check pointers before calling kernel
-    std::cout << "Debug: Checking pointers..." << std::endl;
-    std::cout << "  depthmap: " << (void*)depthmap << std::endl;
-    std::cout << "  m_hashData.d_hashTable: " << (void*)m_hashData.d_hashTable << std::endl;
-    std::cout << "  m_hashData.d_heapCounter: " << (void*)m_hashData.d_heapCounter << std::endl;
-    std::cout << "  d_transform: " << (void*)d_transform << std::endl;
+    VOXELSG_LOG_VERBOSE( << "Debug: Checking pointers..." << std::endl );
+    VOXELSG_LOG_VERBOSE( << "  depthmap: " << (void*)depthmap << std::endl );
+    VOXELSG_LOG_VERBOSE( << "  m_hashData.d_hashTable: " << (void*)m_hashData.d_hashTable << std::endl );
+    VOXELSG_LOG_VERBOSE( << "  m_hashData.d_heapCounter: " << (void*)m_hashData.d_heapCounter << std::endl );
+    VOXELSG_LOG_VERBOSE( << "  d_transform: " << (void*)d_transform << std::endl );
     
     // ===================================================================
     // Kernel Timing Measurement (kernel execution time only)
@@ -490,7 +503,7 @@ void VoxelScene::integrateFromScanData(const float3* depthmap, const uchar3* col
     unsigned int totalAllocatedBefore = initialHeapCounter - heapCounterBeforeAlloc;
     
     // Step 1: Allocate blocks based on depthmap
-    std::cout << "  Step 1: Allocating blocks..." << std::endl;
+    VOXELSG_LOG_VERBOSE( << "  Step 1: Allocating blocks..." << std::endl );
     allocTime = allocBlocksFromDepthMapCUDA(
         m_hashData,
         m_params,
@@ -519,7 +532,7 @@ void VoxelScene::integrateFromScanData(const float3* depthmap, const uchar3* col
                      totalAllocatedAfter, 0, newlyAllocated);
     
     // Step 2: Compactify hash entries (optional, for efficiency)
-    std::cout << "  Step 2: Compactifying hash entries..." << std::endl;
+    VOXELSG_LOG_VERBOSE( << "  Step 2: Compactifying hash entries..." << std::endl );
     compactTime = compactifyHashCUDA(m_hashData, m_params);
     totalKernelTime += compactTime;
     
@@ -543,16 +556,65 @@ void VoxelScene::integrateFromScanData(const float3* depthmap, const uchar3* col
         std::vector<HashSlot> currentActiveBlocks(numActiveBlocks);
         CUDA_CHECK(cudaMemcpy(currentActiveBlocks.data(), m_hashData.d_CompactifiedHashTable,
                               sizeof(HashSlot) * numActiveBlocks, cudaMemcpyDeviceToHost));
+
+        // ===== Direction multiplicity logging (4D vs 3D 비교용) =====
+        // Same spatial (x,y,z) key can have multiple direction slots in 4D.
+        // We compute: ActiveSlots / SpatialBlocks and histogram of how many dirs exist per spatial key.
+        {
+            std::map<std::tuple<int, int, int>, unsigned char> spatialToDirMask;
+            for (int bi = 0; bi < numActiveBlocks; ++bi) {
+                const HashSlot& slot = currentActiveBlocks[bi];
+                if (slot.ptr == -1) continue;
+                auto spatialKey = std::make_tuple(slot.pos.x, slot.pos.y, slot.pos.z);
+                unsigned char& mask = spatialToDirMask[spatialKey]; // default 0
+                if (slot.dir < 6) {
+                    mask = static_cast<unsigned char>(mask | (1u << slot.dir));
+                }
+            }
+
+            const unsigned int spatialBlocks = static_cast<unsigned int>(spatialToDirMask.size());
+            const unsigned int activeSlots = static_cast<unsigned int>(numActiveBlocks);
+            const double avgDirsPerSpatial = (spatialBlocks > 0) ? (static_cast<double>(activeSlots) / static_cast<double>(spatialBlocks)) : 0.0;
+
+            unsigned int hist[7] = {0, 0, 0, 0, 0, 0, 0}; // hist[k] = #spatial keys with k directions
+            for (const auto& kv : spatialToDirMask) {
+                const unsigned char mask = kv.second;
+                unsigned int v = static_cast<unsigned int>(mask);
+                int k = 0;
+                while (v) {
+                    k += (v & 1u);
+                    v >>= 1u;
+                }
+                if (k >= 0 && k <= 6) hist[k] += 1;
+            }
+
+            fs::path dirLogPath = fs::path(m_outputDirectory) / "direction_multiplicity_log.txt";
+            std::ofstream logFile(dirLogPath, std::ios::app);
+            if (logFile.is_open()) {
+                static bool headerWritten = false;
+                if (!headerWritten) {
+                    logFile << "Frame\tActiveSlots\tSpatialBlocks\tAvgDirs\tHist1\tHist2\tHist3\tHist4\tHist5\tHist6\n";
+                    headerWritten = true;
+                }
+
+                logFile << m_numIntegratedFrames << "\t" << activeSlots << "\t" << spatialBlocks << "\t"
+                        << std::fixed << std::setprecision(4) << avgDirsPerSpatial << "\t"
+                        << hist[1] << "\t" << hist[2] << "\t" << hist[3] << "\t" << hist[4] << "\t" << hist[5] << "\t" << hist[6] << "\n";
+                logFile.close();
+            } else {
+                std::cerr << "Failed to open direction multiplicity log: " << dirLogPath << std::endl;
+            }
+        }
         
-        // Static variable to store previous frame's active blocks
-        static std::set<std::tuple<int, int, int>> previousActiveBlocks;
+        // Static variable to store previous frame's active blocks (include dir for 4D hash)
+        static std::set<std::tuple<int, int, int, int>> previousActiveBlocks;
         
         // Find newly allocated blocks (blocks that exist in current but not in previous)
-        std::vector<std::tuple<int, int, int>> newlyAllocatedBlocks;
+        std::vector<std::tuple<int, int, int, int>> newlyAllocatedBlocks;
         for (int i = 0; i < numActiveBlocks; i++) {
             const HashSlot& slot = currentActiveBlocks[i];
             if (slot.ptr != -1) {  // Valid block
-                std::tuple<int, int, int> blockKey(slot.pos.x, slot.pos.y, slot.pos.z);
+                std::tuple<int, int, int, int> blockKey(slot.pos.x, slot.pos.y, slot.pos.z, (int)slot.dir);
                 if (previousActiveBlocks.find(blockKey) == previousActiveBlocks.end()) {
                     // This block is new (not in previous frame)
                     newlyAllocatedBlocks.push_back(blockKey);
@@ -642,9 +704,11 @@ void VoxelScene::integrateFromScanData(const float3* depthmap, const uchar3* col
                     xyzFile << worldX << " " << worldY << " " << worldZ << "\n";
                 }
                 xyzFile.close();
-                printf("[ALLOCATION] Saved %zu newly allocated block positions to %s (heap counter diff: %u, actual: %u)\n", 
-                       newlyAllocatedBlocks.size(), filename.str().c_str(),
-                       heapCounterBeforeAlloc - heapCounterAfterAlloc, actualNewlyAllocated);
+                if (GlobalParamsConfig::get().g_debugVerbose) {
+                    printf("[ALLOCATION] Saved %zu newly allocated block positions to %s (heap counter diff: %u, actual: %u)\n",
+                           newlyAllocatedBlocks.size(), filename.str().c_str(),
+                           heapCounterBeforeAlloc - heapCounterAfterAlloc, actualNewlyAllocated);
+                }
             }
         }
         
@@ -672,8 +736,10 @@ void VoxelScene::integrateFromScanData(const float3* depthmap, const uchar3* col
                     }
                 }
                 xyzFile.close();
-                printf("[ALLOCATION] Saved %d all active block positions to %s\n", 
-                       numActiveBlocks, filename.str().c_str());
+                if (GlobalParamsConfig::get().g_debugVerbose) {
+                    printf("[ALLOCATION] Saved %d all active block positions to %s\n",
+                           numActiveBlocks, filename.str().c_str());
+                }
             }
         }
 #endif // SAVE_ACTIVE_BLOCKS_TO_XYZ
@@ -683,13 +749,13 @@ void VoxelScene::integrateFromScanData(const float3* depthmap, const uchar3* col
         for (int i = 0; i < numActiveBlocks; i++) {
             const HashSlot& slot = currentActiveBlocks[i];
             if (slot.ptr != -1) {
-                previousActiveBlocks.insert(std::make_tuple(slot.pos.x, slot.pos.y, slot.pos.z));
+                previousActiveBlocks.insert(std::make_tuple(slot.pos.x, slot.pos.y, slot.pos.z, (int)slot.dir));
             }
         }
     }
     
     // Step 3: Integrate depth map into allocated blocks
-    std::cout << "  Step 3: Integrating depth map..." << std::endl;
+    VOXELSG_LOG_VERBOSE( << "  Step 3: Integrating depth map..." << std::endl );
     integrateTime = integrateDepthMapIntoBlocksCUDA(
         m_hashData,
         m_params,
@@ -704,29 +770,51 @@ void VoxelScene::integrateFromScanData(const float3* depthmap, const uchar3* col
         fx, fy, cx, cy
     );
     totalKernelTime += integrateTime;
+
+    float blendTimeMs = 0.0f;
+#if VOXELSG_HASH_4D
+    VOXELSG_LOG_VERBOSE( << "  Step 3b: Blending multi-direction slabs (gradient-gated)..." << std::endl );
+    blendTimeMs = blendDirectionalSDFPassCUDA(m_hashData, m_params);
+    totalKernelTime += blendTimeMs;
+#endif
     
-    // Print kernel timing summary
-    std::cout << "\n=== Kernel Execution Time Summary ===" << std::endl;
-    std::cout << "  1. Voxel Allocation:      " << std::fixed << std::setprecision(3) << allocTime << " ms" << std::endl;
-    std::cout << "  2. Hash Compactification: " << std::fixed << std::setprecision(3) << compactTime << " ms" << std::endl;
-    std::cout << "  3. Voxelwise Integration:  " << std::fixed << std::setprecision(3) << integrateTime << " ms" << std::endl;
-    std::cout << "  Total Kernel Time:         " << std::fixed << std::setprecision(3) << totalKernelTime << " ms" << std::endl;
-    std::cout << "=====================================\n" << std::endl;
+    const unsigned int integrationFrameTag = static_cast<unsigned int>(m_numIntegratedFrames);
+
+    if (gpc.g_perfLogIntegration) {
+        logIntegrationTimingRow(m_outputDirectory, integrationFrameTag, "kernel_alloc_ms", static_cast<double>(allocTime));
+        logIntegrationTimingRow(m_outputDirectory, integrationFrameTag, "kernel_compact_ms", static_cast<double>(compactTime));
+        logIntegrationTimingRow(m_outputDirectory, integrationFrameTag, "kernel_integrate_ms", static_cast<double>(integrateTime));
+#if VOXELSG_HASH_4D
+        logIntegrationTimingRow(m_outputDirectory, integrationFrameTag, "kernel_blend_dir_ms", static_cast<double>(blendTimeMs));
+#endif
+        logIntegrationTimingRow(m_outputDirectory, integrationFrameTag, "kernel_total_ms", static_cast<double>(totalKernelTime));
+    }
+
+    // Print kernel timing summary (verbose only)
+    VOXELSG_LOG_VERBOSE( << "\n=== Kernel Execution Time Summary ===" << std::endl );
+    VOXELSG_LOG_VERBOSE( << "  1. Voxel Allocation:      " << std::fixed << std::setprecision(3) << allocTime << " ms" << std::endl );
+    VOXELSG_LOG_VERBOSE( << "  2. Hash Compactification: " << std::fixed << std::setprecision(3) << compactTime << " ms" << std::endl );
+    VOXELSG_LOG_VERBOSE( << "  3. Voxelwise Integration:  " << std::fixed << std::setprecision(3) << integrateTime << " ms" << std::endl );
+#if VOXELSG_HASH_4D
+    VOXELSG_LOG_VERBOSE( << "  4. Dir slab blend:         " << std::fixed << std::setprecision(3) << blendTimeMs << " ms" << std::endl );
+#endif
+    VOXELSG_LOG_VERBOSE( << "  Total Kernel Time:         " << std::fixed << std::setprecision(3) << totalKernelTime << " ms" << std::endl );
+    VOXELSG_LOG_VERBOSE( << "=====================================\n" << std::endl );
     
     // Calculate active voxel count and memory usage (numActiveBlocks already retrieved above)
     const int voxelsPerBlock = SDF_BLOCK_SIZE * SDF_BLOCK_SIZE * SDF_BLOCK_SIZE; // 8^3 = 512
     int numActiveVoxels = numActiveBlocks * voxelsPerBlock;
     size_t activeVoxelDataBytes = static_cast<size_t>(numActiveVoxels) * sizeof(VoxelData);
     
-    // Print memory statistics
-    std::cout << "\n=== Active Voxel Memory Statistics ===" << std::endl;
-    std::cout << "  Active blocks: " << numActiveBlocks << std::endl;
-    std::cout << "  Active voxels: " << numActiveVoxels 
-              << " (blocks × " << voxelsPerBlock << " voxels/block)" << std::endl;
-    std::cout << "  Active voxel data memory: " 
+    // Print memory statistics (verbose only)
+    VOXELSG_LOG_VERBOSE( << "\n=== Active Voxel Memory Statistics ===" << std::endl );
+    VOXELSG_LOG_VERBOSE( << "  Active blocks: " << numActiveBlocks << std::endl );
+    VOXELSG_LOG_VERBOSE( << "  Active voxels: " << numActiveVoxels 
+              << " (blocks × " << voxelsPerBlock << " voxels/block)" << std::endl );
+    VOXELSG_LOG_VERBOSE( << "  Active voxel data memory: " 
               << std::fixed << std::setprecision(2) 
               << (activeVoxelDataBytes / (1024.0 * 1024.0)) << " MB"
-              << " (" << activeVoxelDataBytes << " bytes)" << std::endl;
+              << " (" << activeVoxelDataBytes << " bytes)" << std::endl );
     
     // Calculate total allocated blocks for comparison (initialHeapCounter already declared above)
     unsigned int totalAllocatedBlocks = initialHeapCounter - heapCounterAfterCompact;
@@ -736,16 +824,16 @@ void VoxelScene::integrateFromScanData(const float3* depthmap, const uchar3* col
         size_t totalAllocatedVoxelDataBytes = static_cast<size_t>(totalAllocatedVoxels) * sizeof(VoxelData);
         float activeRatio = (float)numActiveBlocks / totalAllocatedBlocks * 100.0f;
         
-        std::cout << "  Total allocated blocks: " << totalAllocatedBlocks << std::endl;
-        std::cout << "  Total allocated voxels: " << totalAllocatedVoxels << std::endl;
-        std::cout << "  Total allocated voxel data memory: "
+        VOXELSG_LOG_VERBOSE( << "  Total allocated blocks: " << totalAllocatedBlocks << std::endl );
+        VOXELSG_LOG_VERBOSE( << "  Total allocated voxels: " << totalAllocatedVoxels << std::endl );
+        VOXELSG_LOG_VERBOSE( << "  Total allocated voxel data memory: "
                   << std::fixed << std::setprecision(2)
                   << (totalAllocatedVoxelDataBytes / (1024.0 * 1024.0)) << " MB"
-                  << " (" << totalAllocatedVoxelDataBytes << " bytes)" << std::endl;
-        std::cout << "  Active / Allocated ratio: " 
-                  << std::fixed << std::setprecision(1) << activeRatio << "%" << std::endl;
+                  << " (" << totalAllocatedVoxelDataBytes << " bytes)" << std::endl );
+        VOXELSG_LOG_VERBOSE( << "  Active / Allocated ratio: " 
+                  << std::fixed << std::setprecision(1) << activeRatio << "%" << std::endl );
     }
-    std::cout << "=====================================\n" << std::endl;
+    VOXELSG_LOG_VERBOSE( << "=====================================\n" << std::endl );
 
 
     
@@ -829,7 +917,7 @@ void VoxelScene::integrateFromScanData(const float3* depthmap, const uchar3* col
     // Increment frame counter
     m_numIntegratedFrames++;
     
-    std::cout << "VoxelScene: 3-step integration completed. Total frames: " << m_numIntegratedFrames << std::endl;
+    VOXELSG_LOG_VERBOSE( << "VoxelScene: 3-step integration completed. Total frames: " << m_numIntegratedFrames << std::endl );
 }
 
 /**

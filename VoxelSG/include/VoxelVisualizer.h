@@ -26,8 +26,11 @@ void VisualizeDepthMapWithOpenCV(const class ScanDataLoader& loader, const std::
 // Depth map to 3D point cloud conversion and visualization
 void VisualizeDepthMapAsPointCloud(const class ScanDataLoader& loader, const std::string& resolution, int frameIndex);
 
-// Custom depth map visualization
-void VisualizeCustomDepthMap(const class CustomDepthMapGenerator::GeneratedDepthMap& depthmap, std::string dirPath, std::string depthMapType);
+// Custom depth map visualization (frameIndex must match the source frame so outputs align across custom0/rendered/...)
+void VisualizeCustomDepthMap(const class CustomDepthMapGenerator::GeneratedDepthMap& depthmap,
+                             std::string dirPath,
+                             std::string depthMapType,
+                             int frameIndex);
 
 // Transform and visualize PCD in World coordinates
 void TransformAndVisualizePCDInWorld(const class ScanDataLoader& loader, int frameIdx = 0);

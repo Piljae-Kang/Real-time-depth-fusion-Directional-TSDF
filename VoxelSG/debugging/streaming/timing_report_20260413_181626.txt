@@ -1,0 +1,69 @@
+﻿File: D:\VScode\VoxelSG\VoxelSG\output\20260413_181626\streaming_timing_log.txt
+Rows: 20808  |  Frames: 1000  (min=0, max=999)
+
+=== Time_ms by Thread (all sub-steps, not additive) ===
+  AuxiliaryThread1      n=  2002  mean=  3.2839  p50=  4.0229  p95=  6.8508  p99=  7.9313  max=   99.0639
+  AuxiliaryThread2      n=  5236  mean= 11.3902  p50=  2.1132  p95= 32.9893  p99= 51.9139  max=   76.3027
+  MainThread1           n= 10806  mean=  6.3458  p50=  0.0390  p95= 67.9190  p99= 94.4713  max=  113.1737
+  MainThread2           n=  2764  mean=  7.8968  p50=  6.2553  p95= 19.1207  p99= 25.0734  max=   29.5124
+
+=== Per step: mean / p95 / p99 (ms) - sorted by mean desc ===
+  MainThread1 :: streamOutFindBlocksOnGPU::TOTAL                            n= 1000  mean= 62.1243  p95= 97.3977  p99=103.3643
+  AuxiliaryThread2 :: streamInCopyToGPUBuffer::TOTAL                        n= 1000  mean= 30.6464  p95= 51.5247  p99= 57.8205
+  AuxiliaryThread2 :: streamInCopyToGPUBuffer::streamInFindChunk            n= 1000  mean= 25.0324  p95= 45.2397  p99= 51.1998
+  MainThread2 :: streamInInsertToHashTable::TOTAL                           n= 1000  mean= 15.8617  p95= 21.5785  p99= 27.1683
+  AuxiliaryThread2 :: streamInFindChunk::sphere_file_save                   n=  118  mean= 10.3113  p95= 12.4640  p99= 18.5065
+  MainThread2 :: streamInInsertToHashTable::save_block_info_to_file         n=  882  mean=  6.7109  p95=  8.2245  p99= 14.9046
+  AuxiliaryThread1 :: streamOutCopyToChunkGrid::TOTAL                       n= 1001  mean=  6.0789  p95=  7.2015  p99=  8.3588
+  MainThread1 :: streamOutFindBlocksOnGPU::save_block_positions_xyz         n=  544  mean=  5.8567  p95= 12.7006  p99= 15.4123
+  MainThread1 :: streamOutFindBlocksOnGPU::write_heap_block_log             n=  544  mean=  5.0235  p95=  5.7476  p99=  6.2152
+  AuxiliaryThread2 :: streamInFindChunk::file_setup                         n= 1000  mean=  2.1151  p95=  3.5679  p99=  3.7964
+  AuxiliaryThread2 :: streamInFindChunk::file_close                         n=  118  mean=  0.6544  p95=  0.9376  p99=  0.9841
+  AuxiliaryThread2 :: streamInFindChunk::main_loop                          n= 1000  mean=  0.5508  p95=  0.7576  p99=  0.9014
+  AuxiliaryThread1 :: streamOutCopyToChunkGrid::updateChunkGrid             n= 1001  mean=  0.4888  p95=  0.5941  p99=  1.1716
+  MainThread1 :: streamOutFindBlocksOnGPU::streamOutCopyBlocksCUDA          n=  544  mean=  0.3223  p95=  0.4875  p99=  0.6446
+  MainThread1 :: streamOutFindBlocksOnGPU::streamOutFindBlocksCUDA_OP...    n=  999  mean=  0.0900  p95=  0.1138  p99=  0.3033
+  MainThread1 :: streamOutFindBlocksOnGPU::cudaMemcpy_blocksToHost          n=  544  mean=  0.0812  p95=  0.1469  p99=  0.2136
+  MainThread2 :: streamInInsertToHashTable::cudaMemcpy_blockInfosToHost     n=  882  mean=  0.0524  p95=  0.0792  p99=  0.0950
+  MainThread1 :: streamOutFindBlocksOnGPU::getSDFBlockCounter_2             n= 1000  mean=  0.0424  p95=  0.0690  p99=  0.0866
+  MainThread1 :: streamOutFindBlocksOnGPU::cudaMemcpy_blockInfos            n=  544  mean=  0.0383  p95=  0.0682  p99=  0.1088
+  MainThread1 :: streamOutFindBlocksOnGPU::cudaMemcpy_heapCounterBefore     n=  544  mean=  0.0379  p95=  0.0535  p99=  0.0738
+  MainThread1 :: streamOutFindBlocksOnGPU::cudaMemcpy_numActiveBlocks       n= 1000  mean=  0.0343  p95=  0.0503  p99=  0.0718
+  MainThread1 :: streamOutFindBlocksOnGPU::getSDFBlockCounter               n=  999  mean=  0.0342  p95=  0.0499  p99=  0.0755
+  MainThread1 :: streamOutFindBlocksOnGPU::cudaMemcpy_heapCounterAfter      n=  544  mean=  0.0335  p95=  0.0519  p99=  0.0684
+  MainThread1 :: streamOutFindBlocksOnGPU::clearSDFBlockCounter             n= 1000  mean=  0.0276  p95=  0.0418  p99=  0.0540
+  MainThread1 :: streamOutFindBlocksOnGPU::resetHasMutexCUDA                n= 1000  mean=  0.0226  p95=  0.0292  p99=  0.0390
+  AuxiliaryThread2 :: streamInFindChunk::setup_calculation                  n= 1000  mean=  0.0002  p95=  0.0003  p99=  0.0004
+
+=== Frame-level TOTAL (sum of rows ending with TOTAL per thread) ===
+  AuxiliaryThread1      frames_with_TOTAL= 1000  mean=  6.0850 ms  p95=  7.2023  p99=  8.3844
+  AuxiliaryThread2      frames_with_TOTAL= 1000  mean= 30.6464 ms  p95= 51.5247  p99= 57.8205
+  MainThread1           frames_with_TOTAL= 1000  mean= 62.1243 ms  p95= 97.3977  p99=103.3643
+  MainThread2           frames_with_TOTAL= 1000  mean= 15.8617 ms  p95= 21.5785  p99= 27.1683
+
+=== By sub-step name only (merged across functions) ===
+  TOTAL                                     n= 4001  mean= 28.6722  p95= 86.0248
+  streamInFindChunk                         n= 1000  mean= 25.0324  p95= 45.2397
+  sphere_file_save                          n=  118  mean= 10.3113  p95= 12.4640
+  save_block_info_to_file                   n=  882  mean=  6.7109  p95=  8.2245
+  save_block_positions_xyz                  n=  544  mean=  5.8567  p95= 12.7006
+  write_heap_block_log                      n=  544  mean=  5.0235  p95=  5.7476
+  file_setup                                n= 1000  mean=  2.1151  p95=  3.5679
+  file_close                                n=  118  mean=  0.6544  p95=  0.9376
+  main_loop                                 n= 1000  mean=  0.5508  p95=  0.7576
+  updateChunkGrid                           n= 1001  mean=  0.4888  p95=  0.5941
+  streamOutCopyBlocksCUDA                   n=  544  mean=  0.3223  p95=  0.4875
+  streamOutFindBlocksCUDA_OPTIMIZED         n=  999  mean=  0.0900  p95=  0.1138
+  cudaMemcpy_blocksToHost                   n=  544  mean=  0.0812  p95=  0.1469
+  cudaMemcpy_blockInfosToHost               n=  882  mean=  0.0524  p95=  0.0792
+  getSDFBlockCounter_2                      n= 1000  mean=  0.0424  p95=  0.0690
+  cudaMemcpy_blockInfos                     n=  544  mean=  0.0383  p95=  0.0682
+  cudaMemcpy_heapCounterBefore              n=  544  mean=  0.0379  p95=  0.0535
+  cudaMemcpy_numActiveBlocks                n= 1000  mean=  0.0343  p95=  0.0503
+  getSDFBlockCounter                        n=  999  mean=  0.0342  p95=  0.0499
+  cudaMemcpy_heapCounterAfter               n=  544  mean=  0.0335  p95=  0.0519
+  clearSDFBlockCounter                      n= 1000  mean=  0.0276  p95=  0.0418
+  resetHasMutexCUDA                         n= 1000  mean=  0.0226  p95=  0.0292
+  setup_calculation                         n= 1000  mean=  0.0002  p95=  0.0003
+
+Done.

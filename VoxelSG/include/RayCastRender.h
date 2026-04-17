@@ -36,6 +36,15 @@ private:
     int* m_d_extractedCount;         // Atomic counter for extracted points
     int m_maxExtractedPoints;        // Maximum number of points to extract
     int m_numExtractedPoints;         // Actual number of extracted points
+
+    /** requiredHashDirBin: -1 = all dirs (4D: per-slot slot.dir), 0..5 = that bin only.
+     *  useSpatialRepDir(4D만): requiredHashDirBin==-1일 때 공간 블록당 weight 합 최대 dir만 추출. */
+    int extractSurfacePointsWithRequiredBin(const VoxelScene* voxelScene,
+                                            int requiredHashDirBin,
+                                            float minSDF,
+                                            float maxSDF,
+                                            unsigned int minWeight,
+                                            bool useSpatialRepDir = false);
     
 public:
     /**
@@ -88,18 +97,37 @@ public:
     bool savePointCloudPLY(const std::string& filePath);
     
     /**
-     * Extract surface points from voxel grid (voxelwise extraction)
-     * Similar to Marching Cubes point extraction but simpler
-     * @param voxelScene pointer to VoxelScene containing SDF data
-     * @param minSDF minimum SDF threshold for surface extraction
-     * @param maxSDF maximum SDF threshold for surface extraction
-     * @param minWeight minimum weight threshold for point extraction (default: 1)
-     * @return number of extracted points
+     * Extract surface points (voxelwise). Hash 슬롯을 순회하며 표면 후보를 모읍니다.
+     * @param cameraPose4x4RowMajor VOXELSG_HASH_4D 이고 non-null이면, 카메라 +Z 반대 방향 bin만
+     *        추출(레이캐스트와 동일). nullptr이면 공간 블록당 voxel weight 합이 가장 큰 dir 하나만 추출(중복 면 완화).
      */
     int extractSurfacePoints(const VoxelScene* voxelScene,
                              float minSDF = -0.01f,
                              float maxSDF = 0.01f,
-                             unsigned int minWeight = 1);
+                             unsigned int minWeight = 1,
+                             const float* cameraPose4x4RowMajor = nullptr);
+
+    /**
+     * 단일 방향 bin(0..5: +X,-X,+Y,-Y,+Z,-Z)에 해당하는 슬롯만 추출.
+     * VOXELSG_HASH_4D가 꺼져 있으면 directionBin은 무시되고 전체 해시와 동일하게 한 번만 의미가 있습니다.
+     */
+    int extractSurfacePointsForDirection(const VoxelScene* voxelScene,
+                                         int directionBin,
+                                         float minSDF = -0.01f,
+                                         float maxSDF = 0.01f,
+                                         unsigned int minWeight = 1);
+
+    /**
+     * 6방향 각각 추출. outCounts[0..5]에 방향별 점 개수, 반환값은 합계.
+     * savePathStem이 비어 있지 않으면 "{stem}_dir0.ply" .. "{stem}_dir5.ply" 로 저장.
+     * (3D 모드에서는 dir0만 채우고 나머지는 0, PLY는 하나만 씁니다.)
+     */
+    int extractSurfacePointsAllDirections(const VoxelScene* voxelScene,
+                                          int outCounts[6],
+                                          float minSDF = -0.01f,
+                                          float maxSDF = 0.01f,
+                                          unsigned int minWeight = 1,
+                                          const std::string& savePathStem = std::string());
     
     /**
      * Save extracted surface points as PLY
